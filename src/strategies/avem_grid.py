@@ -1,35 +1,18 @@
 import sys
 import os
-# Add parent directory (src) to path for importing base_strategy
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import polars as pl
 import numpy as np
+import logging
 from base_strategy import BaseStrategy
 
 class AssetValueEquilibratingBacktest(BaseStrategy):
     def generate_signals(self):
-        """Calculates entry/exit boundaries. 
-        
-        Note: For the Asset-Value Equilibrating Model, signals are calculated 
-        dynamically on path iterations in the run_backtest loop rather than 
-        pre-computed.
-        """
-        pass # Grid models calculate signals on path iterations dynamically
+        """Signals are dynamically generated on-path inside the run_backtest loop."""
+        pass
 
     def run_backtest(self) -> dict:
-        """Executes the grid backtesting simulation loop.
-
-        Simulates portfolio rebalancing dynamically to match the target equity ratio,
-        applying volatility-based target ratio modifications, transaction friction,
-        and cash interest yield.
-
-        Returns:
-            A dictionary containing:
-            - ticker: The stock ticker symbol.
-            - final_nav: The ending Net Asset Value of the portfolio.
-            - strategy_return_pct: The strategy percentage return.
-        """
         cash = float(self.config["backtest"]["initial_capital"])
         base_ratio = self.config["backtest"]["target_equity_ratio"]
         current_target_ratio = base_ratio
@@ -37,57 +20,90 @@ class AssetValueEquilibratingBacktest(BaseStrategy):
         yield_rate = self.config["backtest"]["cash_yield"] / 365.25
         friction = self.config["backtest"]["friction_fee"]
         
+        # Load liquidity parameter from configuration to avoid hardcoded variables (Constraint 0)
+        max_volume_participation = float(self.config["backtest"]["max_volume_participation"])
+        
         shares = 0.0
         grid_initialized = False
-        
-        # High-speed extraction via native Polars series arrays
+        pending_action, pending_shares = None, 0.0
+
+        # Retrieve vectors for simulation (Constraint 2)
         timestamps = self.data["date"].to_list()
-        prices = self.data["close"].to_numpy().astype(float)
-        start_anchor_price = float(prices[0])
+        open_prices = self.data["open"].to_numpy().astype(float)
+        close_prices = self.data["adj_close"].to_numpy().astype(float)
+        market_volumes = self.data["volume"].to_numpy().astype(float)
+        
+        start_anchor_price = float(close_prices[0])
         ticker = self.data["ticker"][0]
 
-        for date, current_price in zip(timestamps, prices):
-            current_price = float(current_price)
+        for i in range(len(timestamps)):
+            date = timestamps[i]
+            current_open = float(open_prices[i])
+            current_close = float(close_prices[i])
+            daily_market_volume = float(market_volumes[i])
+            
+            # Phase 1: Execute Pending orders at morning Open (Constraint 4)
+            if pending_action is not None:
+                # Limit order execution based on liquidity constraint (Constraint 3)
+                max_allowed_shares = daily_market_volume * max_volume_participation
+                executed_shares = min(pending_shares, max_allowed_shares)
+                
+                if pending_action == 'BUY' and cash > 0:
+                    cost = executed_shares * current_open * (1 + friction)
+                    if cash < cost:
+                        executed_shares = float(int(round(cash / (current_open * (1 + friction)))))
+                        cost = executed_shares * current_open * (1 + friction)
+                    if executed_shares > 0:
+                        cash -= cost
+                        shares += executed_shares
+                elif pending_action == 'SELL' and shares > 0:
+                    executed_shares = min(executed_shares, shares)
+                    if executed_shares > 0:
+                        cash += (executed_shares * current_open * (1 - friction))
+                        shares -= executed_shares
+                pending_action, pending_shares = None, 0.0
+
             if cash > 0 and grid_initialized:
                 cash += (cash * yield_rate)
 
-            current_nav = cash + (shares * current_price)
-            current_ratio = (shares * current_price) / current_nav if current_nav > 0 else 0
+            current_nav = cash + (shares * current_close)
+            current_ratio = (shares * current_close) / current_nav if current_nav > 0 else 0
 
+            # Grid initialization
             if not grid_initialized:
                 target_val = current_nav * current_target_ratio
-                shares = float(int(round(target_val / current_price)))
-                cash -= (shares * current_price * (1 + friction))
+                initial_shares = float(int(round(target_val / current_open)))
+                max_init = daily_market_volume * max_volume_participation
+                shares = min(initial_shares, float(int(max_init)))
+                cash -= (shares * current_open * (1 + friction))
                 grid_initialized = True
+                start_anchor_price = current_close
                 continue
 
             # Volatility Accelerant Logic
-            if current_price >= start_anchor_price * 1.15:
-                start_anchor_price = current_price
+            if current_close >= start_anchor_price * 1.15:
+                start_anchor_price = current_close
                 if current_target_ratio < 0.85:
                     current_target_ratio += 0.05
-            elif current_price <= start_anchor_price * 0.85:
-                start_anchor_price = current_price
+            elif current_close <= start_anchor_price * 0.85:
+                start_anchor_price = current_close
                 current_target_ratio = base_ratio
 
-            # Rebalancing Evaluation
+            # Signal Generation for Tomorrow morning (Constraint 4: Calculated at Day T Close)
             deviation = current_ratio - current_target_ratio
-            if deviation <= -tolerance and cash > 0:
-                deficit = (current_nav * current_target_ratio) - (shares * current_price)
-                to_buy = float(int(round(deficit / current_price)))
-                cost = to_buy * current_price * (1 + friction)
-                if cash >= cost and to_buy > 0:
-                    cash -= cost
-                    shares += to_buy
-            elif deviation >= tolerance and shares > 0:
-                surplus = (shares * current_price) - (current_nav * current_target_ratio)
-                to_sell = float(int(round(surplus / current_price)))
-                if shares >= to_sell and to_sell > 0:
-                    cash += (to_sell * current_price * (1 - friction))
-                    shares -= to_sell
+            if deviation <= -tolerance:
+                deficit = (current_nav * current_target_ratio) - (shares * current_close)
+                pending_shares = float(int(round(deficit / current_close)))
+                if pending_shares > 0:
+                    pending_action = 'BUY'
+            elif deviation >= tolerance:
+                surplus = (shares * current_close) - (current_nav * current_target_ratio)
+                pending_shares = float(int(round(surplus / current_close)))
+                if pending_shares > 0:
+                    pending_action = 'SELL'
 
-            self.daily_metrics.append({'date': date, 'nav': cash + (shares * current_price)})
+            self.daily_metrics.append({'date': date, 'nav': cash + (shares * current_close)})
 
-        final_nav = cash + (shares * prices[-1])
+        final_nav = cash + (shares * close_prices[-1])
         strat_return = ((final_nav - self.config["backtest"]["initial_capital"]) / self.config["backtest"]["initial_capital"]) * 100
         return {"ticker": ticker, "final_nav": final_nav, "strategy_return_pct": strat_return}
