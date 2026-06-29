@@ -12,5 +12,5 @@ baskets:
   core_tech: ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
   value_staples: ["JNJ", "PG", "XOM", "KO"]
 
-downloader_start_date: "2021-01-01"
+downloader_start_date: "2010-01-01"
 
