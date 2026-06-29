@@ -1,4 +1,4 @@
-AQL architectural constraints and the core source files
+# AQL architectural constraints and the core source files
 
 Please build out the 'aql' (Alb Quant Lab) development environment natively for my M1 Max Mac using the 'uv' package manager. 
 
