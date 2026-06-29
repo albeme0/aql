@@ -1,0 +1,16 @@
+database:
+  path: "aql.duckdb"
+  
+backtest:
+  initial_capital: 10000
+  target_equity_ratio: 0.65
+  rebalance_tolerance: 0.08
+  cash_yield: 0.045
+  friction_fee: 0.002
+
+baskets:
+  core_tech: ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+  value_staples: ["JNJ", "PG", "XOM", "KO"]
+
+downloader_start_date: "2021-01-01"
+
