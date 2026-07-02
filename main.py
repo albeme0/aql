@@ -7,10 +7,10 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 import yaml
 import duckdb
 import polars as pl
-from src.ingest import run_upsert_pipeline
-from src.strategies.avem_grid import AssetValueEquilibratingBacktest
-from src.strategies.pairs_arb import run_pairs_screener
-from src.strategies.options_vol import run_options_vol_screener
+from ingest import run_upsert_pipeline
+from strategies.avem_grid import AssetValueEquilibratingBacktest
+from strategies.pairs_arb import run_pairs_screener
+from strategies.options_vol import run_options_vol_screener
 
 def main(config_path="config.yaml"):
     print("==================================================")

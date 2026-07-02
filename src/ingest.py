@@ -9,6 +9,50 @@ from datetime import datetime, timedelta
 import yfinance as yf
 from downloader import get_clean_financial_data
 
+def fill_missing_historical_prices(con, ticker: str, target_start_date_str: str):
+    """
+    Checks if the ticker has daily prices starting from target_start_date_str.
+    If the earliest date in the database is later than target_start_date_str,
+    downloads and inserts the missing historical prices.
+    """
+    try:
+        target_start_date = datetime.strptime(target_start_date_str, '%Y-%m-%d').date()
+    except Exception as e:
+        logging.error(f"Invalid target_start_date format: {target_start_date_str}. Error: {e}")
+        return
+
+    try:
+        # Check the minimum date in database for this ticker
+        min_date_res = con.execute(
+            "SELECT MIN(date) FROM daily_prices WHERE ticker = ?", (ticker,)
+        ).fetchone()[0]
+    except Exception as e:
+        logging.error(f"Error querying MIN(date) for ticker {ticker}: {e}")
+        return
+
+    if min_date_res is not None and min_date_res > target_start_date:
+        # Calculate the end date for historical fetch (up to the day before min_date_res)
+        # Note: yfinance end date is exclusive, so fetching up to min_date_res will cover the days before it
+        historical_end_date_str = min_date_res.strftime('%Y-%m-%d')
+        print(f"  🔍 Detected missing historical prices for {ticker} between {target_start_date_str} and {historical_end_date_str}.")
+        logging.info(f"Filling missing historical prices for {ticker} from {target_start_date_str} to {historical_end_date_str}")
+        
+        raw_df = get_clean_financial_data(ticker, target_start_date_str, historical_end_date_str)
+        if raw_df is not None and not raw_df.empty:
+            df_clean = raw_df.reset_index()
+            df_clean.columns = ['date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
+            df_clean['ticker'] = ticker
+            df_clean = df_clean[['ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']]
+            try:
+                con.execute("INSERT OR IGNORE INTO daily_prices SELECT * FROM df_clean")
+                print(f"  ✅ Filled missing historical prices for {ticker}.")
+                logging.info(f"Successfully filled missing historical prices for {ticker}.")
+            except Exception as e:
+                logging.error(f"Error inserting historical prices for {ticker}: {e}")
+        else:
+            print(f"  ⚠️ No historical data found for {ticker} in the missing range.")
+            logging.warning(f"No historical data found for {ticker} from {target_start_date_str} to {historical_end_date_str}")
+
 def run_upsert_pipeline(config_path="config.yaml"):
     os.makedirs('logs', exist_ok=True)
     logging.basicConfig(filename='logs/execution.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -63,6 +107,9 @@ def run_upsert_pipeline(config_path="config.yaml"):
     
     print(f"🔄 Syncing dual-price vectors to {db_path}...")
     for t in tickers:
+        # Check and fill missing historical data first
+        fill_missing_historical_prices(con, t, config["downloader_start_date"])
+        
         last_date_res = con.execute(f"SELECT MAX(date) FROM daily_prices WHERE ticker = '{t}'").fetchone()[0]
         start_date = (last_date_res + timedelta(days=1)).strftime('%Y-%m-%d') if last_date_res else config["downloader_start_date"]
         end_date = datetime.now().strftime('%Y-%m-%d')

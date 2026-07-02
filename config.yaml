@@ -13,7 +13,7 @@ options_analysis:
   ticker: "GLW"
   target_strike: 200.0
 
-downloader_start_date: "2021-01-01"
+downloader_start_date: "2010-01-01"
 
 portfolio:
   - ticker: "TSLA"

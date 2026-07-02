@@ -29,28 +29,6 @@ import scipy.stats as si
 import warnings
 warnings.filterwarnings('ignore')
 
-# --- 1. Reusable Clean Financial Data Downloader ---
-def get_clean_financial_data(ticker, start_date, end_date):
-    """Downloads and prepares adjusted stock data from Yahoo Finance."""
-    try:
-        data = yf.download(ticker, start=start_date, end=end_date, progress=False)
-        if data.empty:
-            return None
-        if isinstance(data.columns, pd.MultiIndex):
-            if 'Adj Close' in data.columns.get_level_values(0):
-                data = data['Adj Close'].to_frame(name='Close')
-            elif 'Close' in data.columns.get_level_values(0):
-                data = data['Close'].to_frame(name='Close')
-        else:
-            if 'Adj Close' in data.columns:
-                data['Close'] = data['Adj Close']
-                
-        data = data[['Close']].copy()
-        data = data.ffill().bfill()
-        return data
-    except Exception:
-        return None
-
 # --- 2. Black-Scholes Greek Calculator Engine ---
 def calculate_option_delta(S, K, T, r, sigma, option_type="call"):
     """Calculates the exact Black-Scholes Delta for structural strike targeting."""
