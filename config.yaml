@@ -15,3 +15,7 @@ options_analysis:
 
 downloader_start_date: "2010-01-01"
 
+fundamental_screening:
+  sp500_pe_baseline: 25.0
+
+

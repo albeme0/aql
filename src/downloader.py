@@ -17,3 +17,55 @@ def get_clean_financial_data(ticker: str, start_date: str, end_date: str) -> pd.
         return df_clean
     except Exception:
         return None
+
+import numpy as np
+
+def get_fundamental_data(ticker):
+    """Downloads quarterly financials and calculates valuation metrics."""
+    try:
+        stock = yf.Ticker(ticker)
+        
+        # Fetch raw quarterly data
+        inc = stock.quarterly_income_stmt
+        bs = stock.quarterly_balance_sheet
+        cf = stock.quarterly_cashflow
+        
+        if inc.empty or bs.empty or cf.empty:
+            return None
+
+        dates = inc.columns
+        metrics = []
+        info = stock.info
+
+        for date in dates:
+            try:
+                ebit = inc.loc['EBIT', date] if 'EBIT' in inc.index else np.nan
+                revenue = inc.loc['Total Revenue', date] if 'Total Revenue' in inc.index else np.nan
+                fcf = cf.loc['Free Cash Flow', date] if 'Free Cash Flow' in cf.index else np.nan
+                dividends = cf.loc['Cash Dividends Paid', date] if 'Cash Dividends Paid' in cf.index else 0
+                current_assets = bs.loc['Total Current Assets', date] if 'Total Current Assets' in bs.index else np.nan
+                current_liabilities = bs.loc['Total Current Liabilities', date] if 'Total Current Liabilities' in bs.index else np.nan
+                
+                op_margin = (ebit / revenue * 100) if revenue else np.nan
+                current_ratio = (current_assets / current_liabilities) if current_liabilities else np.nan
+                div_to_fcf = abs(dividends / fcf) if fcf else np.nan
+                
+                metrics.append({
+                    'ticker': ticker,
+                    'date': date.strftime('%Y-%m-%d'),
+                    'operating_margin': op_margin,
+                    'eps_growth_5yr': info.get('earningsGrowth', np.nan) * 100,
+                    'pe_ratio': info.get('trailingPE', np.nan),
+                    'p_fcf': info.get('priceToFreeCashFlows', np.nan) or (info.get('marketCap', 0) / fcf if fcf else np.nan),
+                    'div_yield': info.get('dividendYield', 0) * 100 if info.get('dividendYield') else 0,
+                    'div_to_fcf': div_to_fcf,
+                    'current_ratio': current_ratio
+                })
+            except Exception:
+                continue
+
+        df = pd.DataFrame(metrics).dropna(subset=['operating_margin'])
+        return df
+
+    except Exception as e:
+        return None

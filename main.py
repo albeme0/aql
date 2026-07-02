@@ -11,6 +11,7 @@ from ingest import run_upsert_pipeline
 from strategies.avem_grid import AssetValueEquilibratingBacktest
 from strategies.pairs_arb import run_pairs_screener
 from strategies.options_vol import run_options_vol_screener
+from fundamental_screener import FundamentalScreener
 
 def main(config_path="config.yaml"):
     print("==================================================")
@@ -27,6 +28,20 @@ def main(config_path="config.yaml"):
         
     db_path = config["database"]["path"]
     
+    # 1.5 Run Fundamental Screening
+    print("\n[STEP 1.5] Running Fundamental Screener...")
+    try:
+        screener = FundamentalScreener(db_path)
+        sp500_pe = float(config.get("fundamental_screening", {}).get("sp500_pe_baseline", 25.0))
+        passed_stocks = screener.run_buffett_screen(sp500_pe)
+        print("\nFUNDAMENTAL SCREENING RESULTS (Buffett Screen):")
+        if not passed_stocks.is_empty():
+            print(passed_stocks)
+        else:
+            print("  ❌ No tickers passed the Warren Buffett fundamental checklist.")
+    except Exception as e:
+        print(f"  ❌ Error running fundamental screener: {e}")
+        
     # 2. Run AVEM Grid Backtest
     print("\n[STEP 2] Running Asset-Value Equilibrating Grid Backtests...")
     # Open DB connection in read_only mode (Constraint 1)

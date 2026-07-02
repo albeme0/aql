@@ -7,7 +7,7 @@ import yaml
 import logging
 from datetime import datetime, timedelta
 import yfinance as yf
-from downloader import get_clean_financial_data
+from downloader import get_clean_financial_data, get_fundamental_data
 
 def fill_missing_historical_prices(con, ticker: str, target_start_date_str: str):
     """
@@ -67,6 +67,17 @@ def run_upsert_pipeline(config_path="config.yaml"):
     
     con = duckdb.connect(db_path, config={'access_mode': 'READ_WRITE'})
     
+    # Fallback to existing tickers in database if config portfolio is empty
+    if not tickers:
+        try:
+            db_tickers = [row[0] for row in con.execute("SELECT DISTINCT ticker FROM daily_prices").fetchall()]
+            if db_tickers:
+                tickers = db_tickers
+            else:
+                tickers = ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+        except Exception:
+            tickers = ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+    
     # Schema validation check for legacy tables missing adj_close column
     try:
         columns_info = con.execute("PRAGMA table_info('daily_prices')").fetchall()
@@ -105,6 +116,22 @@ def run_upsert_pipeline(config_path="config.yaml"):
         );
     """)
     
+    # Delta 1: Fundamental Data Schema
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS fundamentals (
+            ticker VARCHAR,
+            date DATE,
+            operating_margin DOUBLE,
+            eps_growth_5yr DOUBLE,
+            pe_ratio DOUBLE,
+            p_fcf DOUBLE,
+            div_yield DOUBLE,
+            div_to_fcf DOUBLE,
+            current_ratio DOUBLE,
+            PRIMARY KEY (ticker, date)
+        );
+    """)
+    
     print(f"🔄 Syncing dual-price vectors to {db_path}...")
     for t in tickers:
         # Check and fill missing historical data first
@@ -114,18 +141,30 @@ def run_upsert_pipeline(config_path="config.yaml"):
         start_date = (last_date_res + timedelta(days=1)).strftime('%Y-%m-%d') if last_date_res else config["downloader_start_date"]
         end_date = datetime.now().strftime('%Y-%m-%d')
         
-        if start_date >= end_date:
-            print(f"  ✅ Ticker {t} is already up to date.")
-            continue
+        if start_date < end_date:
+            raw_df = get_clean_financial_data(t, start_date, end_date)
+            if raw_df is not None and not raw_df.empty:
+                df_clean = raw_df.reset_index()
+                df_clean.columns = ['date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
+                df_clean['ticker'] = t
+                df_clean = df_clean[['ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']]
+                con.execute("INSERT OR IGNORE INTO daily_prices SELECT * FROM df_clean")
+                print(f"  ✅ Ticker {t} daily prices synchronized up to current dates.")
+        else:
+            print(f"  ✅ Ticker {t} daily prices are already up to date.")
             
-        raw_df = get_clean_financial_data(t, start_date, end_date)
-        if raw_df is not None and not raw_df.empty:
-            df_clean = raw_df.reset_index()
-            df_clean.columns = ['date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
-            df_clean['ticker'] = t
-            df_clean = df_clean[['ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']]
-            con.execute("INSERT OR IGNORE INTO daily_prices SELECT * FROM df_clean")
-            print(f"  ✅ Ticker {t} synchronized up to current dates.")
+        # Delta 1: Sync fundamentals
+        print(f"  🔄 Syncing fundamentals for {t}...")
+        try:
+            df_fund = get_fundamental_data(t)
+            if df_fund is not None and not df_fund.empty:
+                con.execute("INSERT OR IGNORE INTO fundamentals SELECT * FROM df_fund")
+                print(f"  ✅ Ticker {t} fundamentals synchronized.")
+            else:
+                print(f"  ⚠️ No fundamentals found for {t}.")
+        except Exception as e:
+            logging.error(f"Error syncing fundamentals for {t}: {e}")
+            print(f"  ❌ Error syncing fundamentals for {t}: {e}")
             
     print(f"📊 Syncing portfolio metadata table in {db_path}...")
     initial_capital = config["backtest"]["initial_capital"]
