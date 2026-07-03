@@ -124,7 +124,8 @@ with tab_results:
                 try:
                     # Extract the equity curve for the best parameter combination
                     best_equity = pf.value()[best_params]
-                    fig_equity = px.line(best_equity, title="Portfolio Value Over Time")
+                    best_equity_df = best_equity.to_frame(name="Portfolio Value")
+                    fig_equity = px.line(best_equity_df, y="Portfolio Value", title="Portfolio Value Over Time")
                     st.plotly_chart(fig_equity, use_container_width=True)
                 except Exception as e:
                     st.error(f"Error plotting equity curve: {e}")
