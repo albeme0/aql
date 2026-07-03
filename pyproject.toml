@@ -16,4 +16,5 @@ dependencies = [
     "statsmodels>=0.14.6",
     "yfinance>=1.5.1",
     "vectorbt>=1.0.0",
+    "streamlit>=1.41.0",
 ]
