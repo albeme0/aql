@@ -31,9 +31,11 @@ def main(config_path="config.yaml"):
     # 1.5 Run Fundamental Screening
     print("\n[STEP 1.5] Running Fundamental Screener...")
     try:
+        import datetime
+        today_str = datetime.date.today().strftime("%Y-%m-%d")
         screener = FundamentalScreener(db_path)
         sp500_pe = float(config.get("fundamental_screening", {}).get("sp500_pe_baseline", 25.0))
-        passed_stocks = screener.run_buffett_screen(sp500_pe)
+        passed_stocks = screener.run_buffett_screen(as_of_date=today_str, sp500_pe_baseline=sp500_pe)
         print("\nFUNDAMENTAL SCREENING RESULTS (Buffett Screen):")
         if not passed_stocks.is_empty():
             print(passed_stocks)
