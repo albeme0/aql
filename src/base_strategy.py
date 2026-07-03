@@ -68,3 +68,12 @@ class BaseStrategy(ABC):
         # Future expansion: Add logic for rapid spikes in TNX or TIPS/IEF ratio
         
         return True
+
+    def get_optimization_grid(self):
+        """
+        Defines the parameter search space for Walk-Forward Optimization.
+        Must be overridden by child strategy classes.
+        Example return for a child class: 
+        {'fast_window': np.arange(10, 50, 5), 'slow_window': np.arange(50, 200, 10)}
+        """
+        raise NotImplementedError("Strategy must define its parameter grid for WFO.")
