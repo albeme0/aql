@@ -7,7 +7,7 @@ import yaml
 import logging
 from datetime import datetime, timedelta
 import yfinance as yf
-from downloader import get_clean_financial_data, get_fundamental_data
+from downloader import get_clean_financial_data, get_fundamental_data, get_macro_data
 
 def fill_missing_historical_prices(con, ticker: str, target_start_date_str: str):
     """
@@ -49,9 +49,30 @@ def fill_missing_historical_prices(con, ticker: str, target_start_date_str: str)
                 logging.info(f"Successfully filled missing historical prices for {ticker}.")
             except Exception as e:
                 logging.error(f"Error inserting historical prices for {ticker}: {e}")
-        else:
             print(f"  ⚠️ No historical data found for {ticker} in the missing range.")
             logging.warning(f"No historical data found for {ticker} from {target_start_date_str} to {historical_end_date_str}")
+
+def update_macro_regimes(con):
+    """Fetches and updates the macro_regimes table in DuckDB."""
+    try:
+        result = con.execute("SELECT MAX(date) FROM macro_regimes").fetchone()[0]
+    except Exception:
+        result = None
+        
+    if result:
+        if isinstance(result, str):
+            start_date = result
+        else:
+            start_date = result.strftime('%Y-%m-%d')
+    else:
+        start_date = "2010-01-01"
+        
+    df = get_macro_data(start_date=start_date)
+    if df is not None and not df.empty:
+        con.execute("INSERT OR REPLACE INTO macro_regimes SELECT * FROM df")
+        max_date = df['date'].max()
+        max_date_str = max_date.strftime('%Y-%m-%d') if hasattr(max_date, 'strftime') else str(max_date)
+        print(f"✅ Macro regimes updated up to {max_date_str}")
 
 def run_upsert_pipeline(config_path="config.yaml"):
     os.makedirs('logs', exist_ok=True)
@@ -131,6 +152,19 @@ def run_upsert_pipeline(config_path="config.yaml"):
             PRIMARY KEY (ticker, date)
         );
     """)
+    
+    # Delta 2: Macro Regime Schema
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS macro_regimes (
+            date DATE PRIMARY KEY,
+            vix_close DOUBLE,
+            tnx_yield DOUBLE,
+            tips_ief_ratio DOUBLE,
+            xle_close DOUBLE,
+            spy_close DOUBLE
+        )
+    """)
+    print("✅ Macro Regimes table verified.")
     
     print(f"🔄 Syncing dual-price vectors to {db_path}...")
     for t in tickers:
@@ -249,6 +283,14 @@ def run_upsert_pipeline(config_path="config.yaml"):
             item.get("notes")
         ))
         print(f"  ✅ Metadata updated for ticker {t}.")
+        
+    # Delta 2: Sync macro regimes
+    print("🔄 Syncing macro regimes...")
+    try:
+        update_macro_regimes(con)
+    except Exception as e:
+        logging.error(f"Error syncing macro regimes: {e}")
+        print(f"  ❌ Error syncing macro regimes: {e}")
         
     con.close()
     print("🚀 Ingestion Sync Loop Finished.")

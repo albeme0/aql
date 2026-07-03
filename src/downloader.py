@@ -69,3 +69,39 @@ def get_fundamental_data(ticker):
 
     except Exception as e:
         return None
+
+def get_macro_data(start_date="2010-01-01"):
+    """Downloads macro proxies and calculates regime indicators."""
+    print("Fetching macro regime data...")
+    tickers = ["^VIX", "^TNX", "TIPS", "IEF", "XLE", "SPY"]
+    
+    try:
+        # Download adjusted close prices
+        data = yf.download(tickers, start=start_date, auto_adjust=True, progress=False)
+        if data.empty:
+            return None
+            
+        if 'Close' in data.columns:
+            close_df = data['Close']
+        else:
+            close_df = data
+            
+        # Forward fill missing days (e.g., bond market closed but equities open)
+        close_df = close_df.ffill().dropna()
+        
+        # Calculate derived metrics
+        df = pd.DataFrame(index=close_df.index)
+        df['vix_close'] = close_df['^VIX']
+        df['tnx_yield'] = close_df['^TNX']
+        df['tips_ief_ratio'] = close_df['TIPS'] / close_df['IEF'] # Inflation expectations proxy
+        df['xle_close'] = close_df['XLE'] # Energy shock proxy
+        df['spy_close'] = close_df['SPY'] # Broad market proxy
+        
+        # Reset index to make Date a column for DuckDB ingestion
+        df = df.reset_index()
+        df.rename(columns={'Date': 'date'}, inplace=True)
+        
+        return df
+    except Exception as e:
+        print(f"❌ Error downloading macro data: {e}")
+        return None
