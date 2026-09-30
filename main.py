@@ -1,3 +1,4 @@
+from strategies.covcall_d15_dte45 import run_covered_call_screener
 import sys
 import os
 # Ensure the root directory and src directory are in the Python search path
@@ -88,6 +89,10 @@ def main(config_path="config.yaml"):
     # 4. Run Options Volatility Put Screener
     print("\n[STEP 4] Running Options Volatility Put Screener...")
     run_options_vol_screener(config_path)
+    
+    # 5. Run run_covered_call_screener(target_ticker=ticker_arg)
+    print("\n[STEP 5] Running Covered Call Screener...")
+    run_covered_call_screener(config_path)
     
     print("\n==================================================")
     print("        AQL WORKFLOW RUNNER COMPLETED             ")

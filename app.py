@@ -3,6 +3,7 @@ import duckdb
 import pandas as pd
 import numpy as np
 import plotly.express as px
+import time
 from datetime import date
 import sys
 import os
@@ -26,11 +27,100 @@ def get_db_connection():
 con = get_db_connection()
 
 # Define UI Tabs
-tab_screener, tab_wfo, tab_results = st.tabs([
+tab_db, tab_screener, tab_wfo, tab_results = st.tabs([
+    "🗄️ Database Explorer",
     "📊 Fundamental Screener", 
     "⚙️ Strategy Selection & WFO", 
     "📈 Backtest Results"
 ])
+
+# 0. Database Explorer Tab
+with tab_db:
+    st.header("🗄️ Database Explorer (`aql.duckdb`)")
+    st.caption("Inspect tables, view schemas, preview records, and run custom SQL queries in read-only mode.")
+    
+    col_left, col_right = st.columns([1, 2])
+    
+    # Get table list dynamically
+    try:
+        tables_df = con.execute("SHOW TABLES").df()
+        table_names = tables_df['name'].tolist() if 'name' in tables_df.columns else tables_df.iloc[:, 0].tolist()
+    except Exception as e:
+        table_names = []
+        st.error(f"Error reading tables from database: {e}")
+
+    selected_table = None
+    with col_left:
+        st.subheader("📋 Tables Overview")
+        if table_names:
+            selected_table = st.selectbox("Select Table to Inspect", table_names)
+            
+            # Row count & schema
+            row_count = con.execute(f"SELECT COUNT(*) FROM {selected_table}").fetchone()[0]
+            st.metric("Total Rows", f"{row_count:,}")
+            
+            schema_df = con.execute(f"DESCRIBE {selected_table}").df()
+            st.markdown("**Schema & Types:**")
+            st.dataframe(schema_df[['column_name', 'column_type', 'null']], use_container_width=True)
+        else:
+            st.warning("No tables found in database.")
+
+    with col_right:
+        st.subheader("🔍 Table Data Preview")
+        if table_names and selected_table:
+            preview_order = st.radio("Order preview by", ["Default", "Date (DESC)", "Date (ASC)"], horizontal=True)
+            try:
+                if preview_order == "Date (DESC)":
+                    preview_df = con.execute(f"SELECT * FROM {selected_table} ORDER BY date DESC LIMIT 50").df()
+                elif preview_order == "Date (ASC)":
+                    preview_df = con.execute(f"SELECT * FROM {selected_table} ORDER BY date ASC LIMIT 50").df()
+                else:
+                    preview_df = con.execute(f"SELECT * FROM {selected_table} LIMIT 50").df()
+                
+                st.dataframe(preview_df, use_container_width=True)
+            except Exception:
+                preview_df = con.execute(f"SELECT * FROM {selected_table} LIMIT 50").df()
+                st.dataframe(preview_df, use_container_width=True)
+
+    st.markdown("---")
+    st.subheader("⚡ Interactive SQL Console")
+    st.markdown("Run custom SQL queries directly against `aql.duckdb`.")
+    
+    # Preset query buttons
+    preset_cols = st.columns(4)
+    
+    # Session state for query text
+    if "sql_query_input" not in st.session_state:
+        st.session_state["sql_query_input"] = "SELECT ticker, date, open, high, low, close, volume FROM daily_prices ORDER BY date DESC LIMIT 100;"
+        
+    with preset_cols[0]:
+        if st.button("📊 Price Summary"):
+            st.session_state["sql_query_input"] = "SELECT ticker, COUNT(*) as rows, MIN(date) as start_date, MAX(date) as end_date, ROUND(AVG(close), 2) as avg_close FROM daily_prices GROUP BY ticker ORDER BY rows DESC;"
+    with preset_cols[1]:
+        if st.button("📈 Fundamental Metrics"):
+            st.session_state["sql_query_input"] = "SELECT ticker, date, operating_margin, eps_growth_5yr, pe_ratio, p_fcf FROM fundamentals ORDER BY date DESC, ticker ASC LIMIT 50;"
+    with preset_cols[2]:
+        if st.button("🌐 Macro Indicators"):
+            st.session_state["sql_query_input"] = "SELECT date, vix_close, tnx_yield, tips_ief_ratio, xle_close, spy_close FROM macro_regimes ORDER BY date DESC LIMIT 50;"
+    with preset_cols[3]:
+        if st.button("💼 Portfolio Holdings"):
+            st.session_state["sql_query_input"] = "SELECT * FROM portfolio;"
+
+    # SQL input box bound to session_state
+    user_query = st.text_area("SQL Query", value=st.session_state["sql_query_input"], height=120, key="sql_textarea")
+    
+    if st.button("Run Query", type="primary"):
+        if user_query.strip():
+            with st.spinner("Executing query..."):
+                try:
+                    start_t = time.time()
+                    query_result = con.execute(user_query).df()
+                    elapsed = time.time() - start_t
+                    st.success(f"Query executed in {elapsed:.3f}s — returned {len(query_result):,} rows")
+                    st.dataframe(query_result, use_container_width=True)
+                except Exception as query_err:
+                    st.error(f"SQL Error: {query_err}")
+
 
 # 1. Fundamental Screener Tab
 with tab_screener:
