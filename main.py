@@ -1,4 +1,3 @@
-from strategies.covcall_d15_dte45 import run_covered_call_screener
 import sys
 import os
 # Ensure the root directory and src directory are in the Python search path
@@ -12,6 +11,7 @@ from ingest import run_upsert_pipeline
 from strategies.avem_grid import AssetValueEquilibratingBacktest
 from strategies.pairs_arb import run_pairs_screener
 from strategies.options_vol import run_options_vol_screener
+from strategies.covcall_d15_dte45 import run_covered_call_screener
 from fundamental_screener import FundamentalScreener
 
 def main(config_path="config.yaml"):

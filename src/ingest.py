@@ -95,9 +95,9 @@ def run_upsert_pipeline(config_path="config.yaml"):
             if db_tickers:
                 tickers = db_tickers
             else:
-                tickers = ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+                tickers = ["AMZN", "TSLA", "MSFT", "NVDA", "META", "AAPL", "ARM", "GOOGL", "NFLX" ]
         except Exception:
-            tickers = ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+            tickers = ["AMZN", "TSLA", "NVDA", "META", "AAPL", "ARM", "MSFT", "GOOGL", "NFLX" ]
     
     # Schema validation check for legacy tables missing adj_close column
     try:

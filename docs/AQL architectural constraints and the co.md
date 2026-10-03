@@ -25,7 +25,7 @@ backtest:
   cash_yield: 0.045
   friction_fee: 0.002
 baskets:
-  core_tech: ["TSLA", "NVDA", "META", "AAPL", "AMD", "AMZN", "MSFT", "GOOGL"]
+  core_tech: [ "AMZN", "MSFT", "TSLA", "NVDA" ,"ARM", "PLTR", "NLST", "AAPL", "NFLX" , "AMD", "GOOGL"]
   value_staples: ["JNJ", "PG", "XOM", "KO"]
 
 ### File 2: .gitignore

@@ -26,6 +26,73 @@ def get_db_connection():
 
 con = get_db_connection()
 
+# --- Left Panel (Sidebar): Database Tickers ---
+with st.sidebar:
+    st.header("📊 Database Tickers")
+    st.caption("Active stocks stored in `aql.duckdb`")
+    
+    try:
+        # Fetch distinct db_tickers and summary metrics
+        ticker_summary_df = con.execute("""
+            SELECT 
+                p.ticker AS Ticker,
+                COALESCE(pf.security_name, p.ticker) AS Name,
+                COUNT(p.date) AS Records,
+                MAX(p.date) AS Latest,
+                ROUND(ARG_MAX(p.close, p.date), 2) AS Close
+            FROM daily_prices p
+            LEFT JOIN portfolio pf ON p.ticker = pf.ticker
+            GROUP BY p.ticker, pf.security_name
+            ORDER BY p.ticker ASC
+        """).df()
+        
+        db_tickers = ticker_summary_df["Ticker"].tolist()
+        
+        # High-level metrics
+        col_m1, col_m2 = st.columns(2)
+        with col_m1:
+            st.metric("Total Stocks", len(db_tickers))
+        with col_m2:
+            latest_all = ticker_summary_df["Latest"].max()
+            st.metric("Latest Date", str(latest_all) if latest_all else "N/A")
+            
+        st.markdown("### Stock List")
+        # Search / filter box
+        search_filter = st.text_input("🔍 Filter tickers", placeholder="e.g. NVDA, AAPL")
+        if search_filter:
+            filtered_df = ticker_summary_df[
+                ticker_summary_df["Ticker"].str.contains(search_filter, case=False) |
+                ticker_summary_df["Name"].str.contains(search_filter, case=False)
+            ]
+        else:
+            filtered_df = ticker_summary_df
+            
+        st.dataframe(
+            filtered_df[["Ticker", "Name", "Close"]],
+            hide_index=True,
+            use_container_width=True
+        )
+        
+        # Quick Ticker Inspector
+        st.markdown("---")
+        st.subheader("⚡ Quick Stock Inspector")
+        inspect_ticker = st.selectbox("Select ticker for quick view", db_tickers, key="sidebar_inspect_ticker")
+        if inspect_ticker:
+            row = ticker_summary_df[ticker_summary_df["Ticker"] == inspect_ticker].iloc[0]
+            st.write(f"**{row['Name']}** (`{inspect_ticker}`)")
+            st.write(f"• **Latest Close:** ${row['Close']:,.2f}")
+            st.write(f"• **Historical Days:** {row['Records']:,}")
+            st.write(f"• **Last Updated:** {row['Latest']}")
+            
+    except Exception as e:
+        # Fallback to simple list if summary query fails
+        try:
+            db_tickers = [r[0] for r in con.execute("SELECT DISTINCT ticker FROM daily_prices ORDER BY ticker").fetchall()]
+            st.metric("Total Stocks", len(db_tickers))
+            st.write(db_tickers)
+        except Exception as inner_e:
+            st.error(f"Error loading tickers: {inner_e}")
+
 # Define UI Tabs
 tab_db, tab_screener, tab_wfo, tab_results = st.tabs([
     "🗄️ Database Explorer",

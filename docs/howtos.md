@@ -12,6 +12,17 @@ uv run src/strategies/avem_grid.py
 # 3. Execute the multi-core statistical pairs screener
 uv run src/strategies/pairs_arb.py
 
+# 4. Execute the multi-core statistical pairs screener
+uv run src/strategies/options_vol.py
+
+# 5. Execute the multi-core statistical pairs screener
+uv run src/strategies/covered_call_d15_dte45.py
+
+# 6. Execute the main workflow runner
+uv run main.py
+
+# 7. Run the Streamlit dashboard
+uv run streamlit run app.py
 
 # To find active Jupyter Notebook servers or notebook kernels on macOS, you can use any of the following terminal commands:
 
