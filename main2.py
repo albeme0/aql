@@ -51,13 +51,13 @@ def main(config_path="config.yaml"):
     # Pre-check: Ensure no dangling processes hold a lock on duckdb
     release_duckdb_locks(db_path)
     
-    # 1. Update prices & sync database
-    print("\n[STEP 1] Updating stock prices and database...")
-    run_upsert_pipeline(config_path)
-    print("✅ Stock prices updated successfully.")
+#    # 1. Update prices & sync database
+#    print("\n[STEP 1] Updating stock prices and database...")
+#    run_upsert_pipeline(config_path)
+#    print("✅ Stock prices updated successfully.")
     
     # 2. Launch Streamlit Dashboard
-    app_path = os.path.join(BASE_DIR, "app.py")
+    app_path = os.path.join(BASE_DIR, "app2.py")
     print(f"\n[STEP 2] Launching Streamlit Dashboard ({app_path})...\n")
     
     cmd = [sys.executable, "-m", "streamlit", "run", app_path]
