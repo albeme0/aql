@@ -1,6 +1,4 @@
 # Complete Streamlit App with Dynamic Portfolio Management, Earnings Calendar, & Technical Indicators
-# pyrefly: ignore [missing-import]
-from __unknown__ import show_bb_20_2sigma
 import sys
 import os
 from datetime import datetime, timedelta, date
@@ -299,6 +297,13 @@ with st.sidebar:
     show_sma200 = st.toggle("SMA200", value=False)
     show_bb200 = st.toggle("BB200", value=False)
     
+    # Aliases for compatibility
+    show_bb_20_2sigma = show_bb20
+    show_bb_20_3sigma = show_bb20_3s
+    show_bb_50_2sigma = show_bb50
+    show_bb_100_2sigma = show_bb100
+    show_bb_200_2sigma = show_bb200
+    
     st.markdown("---")  
     st.subheader("Support & Resistance")
     show_sr = st.toggle("Show Key S/R Levels", value=True)
@@ -523,7 +528,7 @@ else:
 
     # ----------------- 1. Price Traces (Row 1) -----------------
     # Bollinger Bands (20, 2σ) - Blue
-    if show_bb_20_2sigma and "bb_upper_20_2" in df.columns:
+    if show_bb20 and "bb_upper_20_2" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index, y=df["bb_upper_20_2"],
@@ -555,7 +560,7 @@ else:
         )
 
     # Bollinger Bands (20, 3σ) - Blue Dash
-    if show_bb_20_3sigma and "bb_upper_20_3" in df.columns:
+    if show_bb20_3s and "bb_upper_20_3" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index, y=df["bb_upper_20_3"],
@@ -578,7 +583,7 @@ else:
         )
 
     # Bollinger Bands (50, 2σ) - Green
-    if show_bb_50_2sigma and "bb_upper_50_2" in df.columns:
+    if show_bb50 and "bb_upper_50_2" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index, y=df["bb_upper_50_2"],
@@ -610,7 +615,7 @@ else:
         )
 
     # Bollinger Bands (100, 2σ) - Yellow #ffd600
-    if show_bb_100_2sigma and "bb_upper_100_2" in df.columns:
+    if show_bb100 and "bb_upper_100_2" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index, y=df["bb_upper_100_2"],
@@ -642,7 +647,7 @@ else:
         )
 
     # Bollinger Bands (200, 2σ) - Red #f44336
-    if show_bb_200_2sigma and "bb_upper_200_2" in df.columns:
+    if show_bb200 and "bb_upper_200_2" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index, y=df["bb_upper_200_2"],
