@@ -7,50 +7,152 @@ import yaml
 import logging
 from datetime import datetime, timedelta
 import yfinance as yf
-from downloader import get_clean_financial_data, get_fundamental_data, get_macro_data
+from downloader import get_raw_prices, get_corporate_actions, get_fundamental_data, get_macro_data, get_ticker_meta
+from market_schema import ensure_market_schema, log_run
 
-def fill_missing_historical_prices(con, ticker: str, target_start_date_str: str):
-    """
-    Checks if the ticker has daily prices starting from target_start_date_str.
-    If the earliest date in the database is later than target_start_date_str,
-    downloads and inserts the missing historical prices.
-    """
-    try:
-        target_start_date = datetime.strptime(target_start_date_str, '%Y-%m-%d').date()
-    except Exception as e:
-        logging.error(f"Invalid target_start_date format: {target_start_date_str}. Error: {e}")
+def _known_tickers(con):
+    """Tickers already tracked: new price tables, then the pre-migration table, then portfolio."""
+    for query in (
+        "SELECT DISTINCT ticker FROM prices_raw",
+        "SELECT DISTINCT ticker FROM daily_prices_legacy",
+        "SELECT DISTINCT ticker FROM portfolio",
+    ):
+        try:
+            found = sorted(row[0] for row in con.execute(query).fetchall())
+            if found:
+                return found
+        except Exception:
+            continue
+    return []
+
+def _insert_prices(con, ticker, df):
+    """Insert a raw-price frame (indexed by date) for one ticker. Returns rows added."""
+    frame = df.reset_index()
+    frame['ticker'] = ticker
+    frame = frame[['ticker', 'date', 'open', 'high', 'low', 'close', 'volume']]
+    before = con.execute("SELECT COUNT(*) FROM prices_raw WHERE ticker = ?", [ticker]).fetchone()[0]
+    con.execute(
+        "INSERT OR IGNORE INTO prices_raw (ticker, date, open, high, low, close, volume) SELECT * FROM frame"
+    )
+    after = con.execute("SELECT COUNT(*) FROM prices_raw WHERE ticker = ?", [ticker]).fetchone()[0]
+    return after - before
+
+def _insert_actions(con, ticker, actions):
+    if actions is None or actions.empty:
         return
+    frame = actions.copy()
+    frame['ticker'] = ticker
+    frame = frame[['ticker', 'date', 'type', 'value']]
+    con.execute("INSERT OR IGNORE INTO corporate_actions SELECT * FROM frame")
 
+def sync_ticker_prices(con, ticker: str, start_date_str: str) -> int:
+    """
+    Sync raw daily prices and corporate actions for one ticker. Returns rows added.
+
+    - First sync (no rows): full download from start_date_str.
+    - New split detected in yfinance: yfinance re-bases ALL history on a split, so we atomically
+      replace the ticker's prices and actions with a fresh full download.
+    - Otherwise: append only new bars (today's partial bar is excluded) and any new dividends.
+    """
+    actions = get_corporate_actions(ticker)
+    new_splits = set()
+    if not actions.empty:
+        known = {
+            (r[0], round(r[1], 6)) for r in con.execute(
+                "SELECT date, value FROM corporate_actions WHERE ticker = ? AND type = 'split'", [ticker]
+            ).fetchall()
+        }
+        fetched = {
+            (r.date, round(r.value, 6)) for r in actions[actions['type'] == 'split'].itertuples()
+        }
+        new_splits = fetched - known
+
+    last_date = con.execute("SELECT MAX(date) FROM prices_raw WHERE ticker = ?", [ticker]).fetchone()[0]
+    end_date = datetime.now().strftime('%Y-%m-%d')
+
+    # A ticker with no stored rows is a first sync; stored history plus a *new* split needs a
+    # full reload because yfinance re-bases all history on a split.
+    needs_reload = last_date is None or bool(new_splits)
+
+    if needs_reload:
+        reason = "first sync" if last_date is None else f"new split(s) {sorted(str(d) for d, _ in new_splits)}"
+        print(f"  🔄 Full price download for {ticker} ({reason}).")
+        full = get_raw_prices(ticker, start_date_str, end_date)
+        if full is None or full.empty:
+            msg = f"No price data returned for {ticker}; existing data left untouched."
+            print(f"  ⚠️ {msg}")
+            logging.warning(msg)
+            log_run(con, "ingest_prices", ticker, "no_data", 0, msg)
+            return 0
+        con.execute("BEGIN TRANSACTION")
+        try:
+            con.execute("DELETE FROM prices_raw WHERE ticker = ?", [ticker])
+            con.execute("DELETE FROM corporate_actions WHERE ticker = ?", [ticker])
+            added = _insert_prices(con, ticker, full)
+            _insert_actions(con, ticker, actions)
+            con.execute("COMMIT")
+        except Exception:
+            con.execute("ROLLBACK")
+            raise
+        print(f"  ✅ Ticker {ticker}: {added} price rows loaded, {len(actions)} corporate actions.")
+        logging.info(f"Full reload for {ticker}: {reason}")
+        log_run(con, "ingest_prices", ticker, "reload", added, reason)
+        return added
+
+    start_date = (last_date + timedelta(days=1)).strftime('%Y-%m-%d')
+    added = 0
+    if start_date < end_date:
+        fresh = get_raw_prices(ticker, start_date, end_date)
+        if fresh is not None and not fresh.empty:
+            added = _insert_prices(con, ticker, fresh)
+            print(f"  ✅ Ticker {ticker}: {added} new price rows.")
+        else:
+            print(f"  ✅ Ticker {ticker} daily prices are already up to date.")
+    else:
+        print(f"  ✅ Ticker {ticker} daily prices are already up to date.")
+    _insert_actions(con, ticker, actions)
+    log_run(con, "ingest_prices", ticker, "ok", added, "")
+    return added
+
+def sync_single_ticker(con, ticker: str, start_date_str: str = "2010-01-01") -> dict:
+    """Sync a single ticker on the fly: prices, corporate actions, and metadata."""
+    ticker = ticker.upper().strip()
+    rows = sync_ticker_prices(con, ticker, start_date_str)
+    meta = get_ticker_meta(ticker)
+    
+    current_unit_cost = None
     try:
-        # Check the minimum date in database for this ticker
-        min_date_res = con.execute(
-            "SELECT MIN(date) FROM daily_prices WHERE ticker = ?", (ticker,)
-        ).fetchone()[0]
-    except Exception as e:
-        logging.error(f"Error querying MIN(date) for ticker {ticker}: {e}")
-        return
+        res = con.execute("SELECT close FROM daily_prices WHERE ticker = ? ORDER BY date DESC LIMIT 1", [ticker]).fetchone()
+        if res:
+            current_unit_cost = res[0]
+    except Exception:
+        pass
 
-    if min_date_res is not None and min_date_res > target_start_date:
-        # Calculate the end date for historical fetch (up to the day before min_date_res)
-        # Note: yfinance end date is exclusive, so fetching up to min_date_res will cover the days before it
-        historical_end_date_str = min_date_res.strftime('%Y-%m-%d')
-        print(f"  🔍 Detected missing historical prices for {ticker} between {target_start_date_str} and {historical_end_date_str}.")
-        logging.info(f"Filling missing historical prices for {ticker} from {target_start_date_str} to {historical_end_date_str}")
-        
-        raw_df = get_clean_financial_data(ticker, target_start_date_str, historical_end_date_str)
-        if raw_df is not None and not raw_df.empty:
-            df_clean = raw_df.reset_index()
-            df_clean.columns = ['date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
-            df_clean['ticker'] = ticker
-            df_clean = df_clean[['ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']]
-            try:
-                con.execute("INSERT OR IGNORE INTO daily_prices SELECT * FROM df_clean")
-                print(f"  ✅ Filled missing historical prices for {ticker}.")
-                logging.info(f"Successfully filled missing historical prices for {ticker}.")
-            except Exception as e:
-                logging.error(f"Error inserting historical prices for {ticker}: {e}")
-            print(f"  ⚠️ No historical data found for {ticker} in the missing range.")
-            logging.warning(f"No historical data found for {ticker} from {target_start_date_str} to {historical_end_date_str}")
+    con.execute("""
+        INSERT INTO portfolio (
+            ticker, security_name, sector, market_cap, dividend_yield,
+            current_unit_cost, active, next_earnings_date, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, now())
+        ON CONFLICT (ticker) DO UPDATE SET
+            security_name = COALESCE(EXCLUDED.security_name, portfolio.security_name),
+            sector = COALESCE(EXCLUDED.sector, portfolio.sector),
+            market_cap = COALESCE(EXCLUDED.market_cap, portfolio.market_cap),
+            dividend_yield = COALESCE(EXCLUDED.dividend_yield, portfolio.dividend_yield),
+            current_unit_cost = COALESCE(EXCLUDED.current_unit_cost, portfolio.current_unit_cost),
+            active = TRUE,
+            next_earnings_date = COALESCE(EXCLUDED.next_earnings_date, portfolio.next_earnings_date),
+            updated_at = now()
+    """, (
+        ticker,
+        meta.get("security_name"),
+        meta.get("sector"),
+        meta.get("market_cap"),
+        meta.get("dividend_yield"),
+        current_unit_cost,
+        meta.get("next_earnings_date")
+    ))
+    return {"ticker": ticker, "rows_added": rows, "meta": meta}
+
 
 def update_macro_regimes(con):
     """Fetches and updates the macro_regimes table in DuckDB."""
@@ -88,106 +190,24 @@ def run_upsert_pipeline(config_path="config.yaml"):
     
     con = duckdb.connect(db_path, config={'access_mode': 'READ_WRITE'})
     
-    # Fallback to existing tickers in database if config portfolio is empty
-    if not tickers:
-        try:
-            db_tickers = [row[0] for row in con.execute("SELECT DISTINCT ticker FROM daily_prices").fetchall()]
-            if db_tickers:
-                tickers = db_tickers
-            else:
-                tickers = ["AMZN", "TSLA", "MSFT", "NVDA", "META", "AAPL", "ARM", "GOOGL", "NFLX" ]
-        except Exception:
-            tickers = ["AMZN", "TSLA", "NVDA", "META", "AAPL", "ARM", "MSFT", "GOOGL", "NFLX" ]
-    
-    # Schema validation check for legacy tables missing adj_close column
-    try:
-        columns_info = con.execute("PRAGMA table_info('daily_prices')").fetchall()
-        if columns_info:
-            column_names = [col[1] for col in columns_info]
-            if 'adj_close' not in column_names:
-                print("⚠️ Outdated database schema detected (missing 'adj_close'). Dropping daily_prices table...")
-                con.execute("DROP TABLE daily_prices")
-    except Exception as e:
-        logging.warning(f"Error checking table schema: {e}")
+    # Create/migrate tables and views first so the ticker fallback below can see legacy data.
+    ensure_market_schema(con)
 
-    # Ensure daily_prices table exists with both close and adj_close (Constraint 2)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS daily_prices (
-            ticker VARCHAR, date DATE, open DOUBLE, high DOUBLE, 
-            low DOUBLE, close DOUBLE, adj_close DOUBLE, volume BIGINT,
-            PRIMARY KEY (ticker, date)
-        );
-    """)
-    
-    # Ensure portfolio table exists (to replace baskets with a table representation)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS portfolio (
-            ticker VARCHAR PRIMARY KEY,
-            security_name VARCHAR,
-            sector VARCHAR,
-            market_cap DOUBLE,
-            dividend_yield DOUBLE,
-            portfolio_pct DOUBLE,
-            target_strike_price DOUBLE,
-            avg_unit_cost DOUBLE,
-            current_unit_cost DOUBLE,
-            current_market_value DOUBLE,
-            traded BOOLEAN,
-            notes VARCHAR
-        );
-    """)
-    
-    # Delta 1: Fundamental Data Schema
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS fundamentals (
-            ticker VARCHAR,
-            date DATE,
-            operating_margin DOUBLE,
-            eps_growth_5yr DOUBLE,
-            pe_ratio DOUBLE,
-            p_fcf DOUBLE,
-            div_yield DOUBLE,
-            div_to_fcf DOUBLE,
-            current_ratio DOUBLE,
-            PRIMARY KEY (ticker, date)
-        );
-    """)
-    
-    # Delta 2: Macro Regime Schema
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS macro_regimes (
-            date DATE PRIMARY KEY,
-            vix_close DOUBLE,
-            tnx_yield DOUBLE,
-            tips_ief_ratio DOUBLE,
-            xle_close DOUBLE,
-            spy_close DOUBLE
-        )
-    """)
-    print("✅ Macro Regimes table verified.")
+    # Fallback to existing tickers in the database if the config portfolio is empty
+    if not tickers:
+        tickers = _known_tickers(con) or ["AMZN", "TSLA", "MSFT", "NVDA", "META", "AAPL", "AMD", "GOOGL"]
     
     print(f"🔄 Syncing dual-price vectors to {db_path}...")
     for t in tickers:
-        # Check and fill missing historical data first
-        fill_missing_historical_prices(con, t, config["downloader_start_date"])
-        
-        last_date_res = con.execute(f"SELECT MAX(date) FROM daily_prices WHERE ticker = '{t}'").fetchone()[0]
-        start_date = (last_date_res + timedelta(days=1)).strftime('%Y-%m-%d') if last_date_res else config["downloader_start_date"]
-        end_date = datetime.now().strftime('%Y-%m-%d')
-        
-        if start_date < end_date:
-            raw_df = get_clean_financial_data(t, start_date, end_date)
-            if raw_df is not None and not raw_df.empty:
-                df_clean = raw_df.reset_index()
-                df_clean.columns = ['date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']
-                df_clean['ticker'] = t
-                df_clean = df_clean[['ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close', 'volume']]
-                con.execute("INSERT OR IGNORE INTO daily_prices SELECT * FROM df_clean")
-                print(f"  ✅ Ticker {t} daily prices synchronized up to current dates.")
-        else:
-            print(f"  ✅ Ticker {t} daily prices are already up to date.")
+        # Sync raw prices + corporate actions (full reload on new splits)
+        try:
+            sync_ticker_prices(con, t, config["downloader_start_date"])
+        except Exception as e:
+            logging.error(f"Error syncing prices for {t}: {e}")
+            print(f"  ❌ Error syncing prices for {t}: {e}")
+            log_run(con, "ingest_prices", t, "error", 0, str(e))
             
-        # Delta 1: Sync fundamentals
+        # Sync fundamentals
         print(f"  🔄 Syncing fundamentals for {t}...")
         try:
             df_fund = get_fundamental_data(t)
@@ -201,32 +221,11 @@ def run_upsert_pipeline(config_path="config.yaml"):
             print(f"  ❌ Error syncing fundamentals for {t}: {e}")
             
     print(f"📊 Syncing portfolio metadata table in {db_path}...")
-    initial_capital = config["backtest"]["initial_capital"]
+    initial_capital = config.get("backtest", {}).get("initial_capital", 10000)
     
-    for item in portfolio_items:
-        t = item["ticker"]
-        # Fetch metadata using yfinance
-        ticker_obj = yf.Ticker(t)
+    for t in tickers:
+        meta = get_ticker_meta(t)
         
-        market_cap = None
-        try:
-            market_cap = ticker_obj.fast_info.get("marketCap", None)
-        except Exception:
-            pass
-        if market_cap is None:
-            try:
-                market_cap = ticker_obj.info.get("marketCap", None)
-            except Exception:
-                pass
-                
-        dividend_yield = None
-        try:
-            dividend_yield = ticker_obj.info.get("dividendYield", None)
-        except Exception:
-            pass
-        if dividend_yield is None:
-            dividend_yield = 0.0
-            
         # Get latest close price from daily_prices table
         current_unit_cost = None
         try:
@@ -235,54 +234,32 @@ def run_upsert_pipeline(config_path="config.yaml"):
                 current_unit_cost = res[0]
         except Exception:
             pass
-        if current_unit_cost is None:
-            try:
-                current_unit_cost = ticker_obj.fast_info.get("lastPrice", None)
-            except Exception:
-                pass
-                
-        avg_unit_cost = float(item.get("avg_unit_cost", 0.0))
-        portfolio_pct = float(item.get("portfolio_pct", 0.0))
-        traded = bool(item.get("traded", False))
-        
-        current_market_value = 0.0
-        if traded and avg_unit_cost > 0 and current_unit_cost is not None:
-            shares = (initial_capital * portfolio_pct) / avg_unit_cost
-            current_market_value = shares * current_unit_cost
             
         con.execute("""
             INSERT INTO portfolio (
                 ticker, security_name, sector, market_cap, dividend_yield,
-                portfolio_pct, target_strike_price, avg_unit_cost, current_unit_cost,
-                current_market_value, traded, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                current_unit_cost, active, next_earnings_date, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, now())
             ON CONFLICT (ticker) DO UPDATE SET
-                security_name = EXCLUDED.security_name,
-                sector = EXCLUDED.sector,
-                market_cap = EXCLUDED.market_cap,
-                dividend_yield = EXCLUDED.dividend_yield,
-                portfolio_pct = EXCLUDED.portfolio_pct,
-                target_strike_price = EXCLUDED.target_strike_price,
-                avg_unit_cost = EXCLUDED.avg_unit_cost,
-                current_unit_cost = EXCLUDED.current_unit_cost,
-                current_market_value = EXCLUDED.current_market_value,
-                traded = EXCLUDED.traded,
-                notes = EXCLUDED.notes
+                security_name = COALESCE(EXCLUDED.security_name, portfolio.security_name),
+                sector = COALESCE(EXCLUDED.sector, portfolio.sector),
+                market_cap = COALESCE(EXCLUDED.market_cap, portfolio.market_cap),
+                dividend_yield = COALESCE(EXCLUDED.dividend_yield, portfolio.dividend_yield),
+                current_unit_cost = COALESCE(EXCLUDED.current_unit_cost, portfolio.current_unit_cost),
+                active = TRUE,
+                next_earnings_date = COALESCE(EXCLUDED.next_earnings_date, portfolio.next_earnings_date),
+                updated_at = now()
         """, (
             t,
-            item.get("security_name"),
-            item.get("sector"),
-            market_cap,
-            dividend_yield,
-            portfolio_pct,
-            item.get("target_strike_price"),
-            avg_unit_cost,
+            meta.get("security_name"),
+            meta.get("sector"),
+            meta.get("market_cap"),
+            meta.get("dividend_yield"),
             current_unit_cost,
-            current_market_value,
-            traded,
-            item.get("notes")
+            meta.get("next_earnings_date")
         ))
-        print(f"  ✅ Metadata updated for ticker {t}.")
+        print(f"  ✅ Metadata updated for ticker {t} (Next Earnings: {meta.get('next_earnings_date')}).")
+
         
     # Delta 2: Sync macro regimes
     print("🔄 Syncing macro regimes...")

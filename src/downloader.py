@@ -18,6 +18,57 @@ def get_clean_financial_data(ticker: str, start_date: str, end_date: str) -> pd.
     except Exception:
         return None
 
+def get_raw_prices(ticker: str, start_date: str, end_date: str = None) -> pd.DataFrame:
+    """
+    Dividend-UNadjusted daily OHLCV (yfinance auto_adjust=False; Close is split-adjusted as of
+    download time). Returns columns [open, high, low, close, volume] indexed by date, or None.
+    Rows with a missing Close are dropped rather than back/forward filled, so no prices are invented.
+    """
+    try:
+        data = yf.download(ticker, start=start_date, end=end_date, auto_adjust=False,
+                           progress=False, actions=False)
+        if data is None or data.empty:
+            return None
+        if isinstance(data.columns, pd.MultiIndex):
+            data.columns = data.columns.get_level_values(0)
+        required = ['Open', 'High', 'Low', 'Close', 'Volume']
+        if not all(col in data.columns for col in required):
+            return None
+        df = data[required].copy().dropna(subset=['Close'])
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = pd.to_datetime(df.index).normalize()
+        df.index.name = 'date'
+        df.columns = [c.lower() for c in df.columns]
+        df['volume'] = df['volume'].fillna(0).astype('int64')
+        return df
+    except Exception:
+        return None
+
+def get_corporate_actions(ticker: str) -> pd.DataFrame:
+    """
+    Dividends and splits for a ticker as a DataFrame [date, type, value].
+    Handles tickers that pay no dividends (yfinance then omits the Dividends column).
+    Returns an empty DataFrame if nothing is available.
+    """
+    empty = pd.DataFrame(columns=['date', 'type', 'value'])
+    try:
+        actions = yf.Ticker(ticker).actions
+        if actions is None or actions.empty:
+            return empty
+        if actions.index.tz is not None:
+            actions.index = actions.index.tz_localize(None)
+        actions.index = pd.to_datetime(actions.index).normalize()
+        rows = []
+        for col, kind in (('Dividends', 'dividend'), ('Stock Splits', 'split')):
+            if col in actions.columns:
+                s = actions[col]
+                s = s[s > 0]
+                rows.extend((d.date(), kind, float(v)) for d, v in s.items())
+        return pd.DataFrame(rows, columns=['date', 'type', 'value']) if rows else empty
+    except Exception:
+        return empty
+
 import numpy as np
 
 def get_fundamental_data(ticker):
@@ -105,3 +156,53 @@ def get_macro_data(start_date="2010-01-01"):
     except Exception as e:
         print(f"❌ Error downloading macro data: {e}")
         return None
+
+
+def get_ticker_meta(ticker: str) -> dict:
+    """
+    Fetch company name, sector, market cap, dividend yield, and next earnings report date.
+    Returns a dict with safe fallback defaults.
+    """
+    try:
+        t = yf.Ticker(ticker)
+        info = {}
+        try:
+            info = t.info or {}
+        except Exception:
+            pass
+        fast = {}
+        try:
+            fast = t.fast_info or {}
+        except Exception:
+            pass
+
+        next_earnings = None
+        try:
+            cal = t.calendar
+            if isinstance(cal, dict) and 'Earnings Date' in cal:
+                ed = cal['Earnings Date']
+                val = ed[0] if isinstance(ed, list) and len(ed) > 0 else ed
+                if hasattr(val, 'strftime'):
+                    next_earnings = val.strftime('%Y-%m-%d')
+                elif isinstance(val, str):
+                    next_earnings = val
+        except Exception:
+            pass
+
+        return {
+            'ticker': ticker,
+            'security_name': info.get('shortName') or info.get('longName') or ticker,
+            'sector': info.get('sector', 'Unknown'),
+            'market_cap': float(fast.get('marketCap') or info.get('marketCap', 0.0) or 0.0),
+            'dividend_yield': float(info.get('dividendYield', 0.0) or 0.0),
+            'next_earnings_date': next_earnings
+        }
+    except Exception as e:
+        return {
+            'ticker': ticker,
+            'security_name': ticker,
+            'sector': 'Unknown',
+            'market_cap': 0.0,
+            'dividend_yield': 0.0,
+            'next_earnings_date': None
+        }
