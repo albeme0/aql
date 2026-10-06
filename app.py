@@ -368,6 +368,17 @@ with st.sidebar:
     ) or "Off"
     show_rsi = (rsi_choice == "On")
 
+    st.markdown("---")
+    st.subheader("Cursor & Crosshair")
+    cursor_mode = st.segmented_control(
+        "Cursor Mode Selector",
+        options=["Standard", "Crosshair Timeline"],
+        default="Standard",
+        key="cursor_mode_btn",
+        label_visibility="collapsed",
+        help="Standard: Lightweight native hover. Crosshair Timeline: Vertical line down to timeline with date pop-up badge."
+    ) or "Standard"
+
 # ----------------- Timeframe State & Main Dashboard -----------------
 if "timeframe" not in st.session_state or st.session_state["timeframe"] not in PERIOD_OPTIONS:
     st.session_state["timeframe"] = "6mo"
@@ -797,7 +808,15 @@ else:
             x=df.index,
             open=c_open, high=c_high, low=c_low, close=c_close,
             name="Candlesticks",
-            increasing_line_color="#26a69a", decreasing_line_color="#ef5350"
+            increasing_line_color="#26a69a", decreasing_line_color="#ef5350",
+            hovertemplate=(
+                "Open: $%{open:,.2f}<br>"
+                "High: $%{high:,.2f}<br>"
+                "Low: $%{low:,.2f}<br>"
+                "Close: $%{close:,.2f}<br>"
+                "Date: %{x|%b %d, %Y}"
+                "<extra></extra>"
+            )
         ),
         row=1, col=1
     )
@@ -830,7 +849,7 @@ else:
                     mode="lines",
                     name=f"{lname} {label_prefix} (${lprice:,.2f})",
                     line=dict(color=line_color, width=1.5, dash=dash_style),
-                    hovertemplate=f"<b>{label_prefix} {lname}</b>: ${lprice:,.2f} ({ldist:+.1f}%)<extra></extra>"
+                    hoverinfo="skip"
                 ),
                 row=1, col=1
             )
@@ -865,7 +884,7 @@ else:
                 name="Volume",
                 marker_color=vol_colors,
                 marker_line_width=0,
-                hovertemplate="Volume: %{y:,.0f}<extra></extra>"
+                hovertemplate="Volume: %{y:,.0f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
             ),
             row=v_target_row, col=1, secondary_y=v_secondary_y
         )
@@ -903,7 +922,8 @@ else:
             go.Scatter(
                 x=df.index, y=df["RSI"],
                 mode="lines", name="RSI (14)",
-                line=dict(color="#ab47bc", width=1.5)
+                line=dict(color="#ab47bc", width=1.5),
+                hovertemplate="RSI: %{y:.2f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
             ),
             row=rsi_row, col=1
         )
@@ -912,16 +932,57 @@ else:
         fig.add_hrect(y0=30, y1=70, fillcolor="gray", opacity=0.08, line_width=0, row=rsi_row, col=1)
         fig.update_yaxes(title_text="RSI", range=[0, 100], row=rsi_row, col=1)
 
+    is_crosshair = (cursor_mode == "Crosshair Timeline")
+
     # ----------------- Formatting -----------------
     fig.update_layout(
         template="plotly_dark",
         height=chart_height,
-        margin=dict(l=30, r=30, t=50, b=30),
+        margin=dict(l=30, r=30, t=50, b=65),
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         bargap=0.1,
-        hoverdistance=25
+        hovermode="x" if is_crosshair else "closest",
+        spikedistance=-1 if is_crosshair else 0,
+        hoverdistance=100 if is_crosshair else 25
     )
+
+    if is_crosshair:
+        # Crosshair vertical spikeline: draw line down from cross across all subplots to the timeline
+        fig.update_xaxes(
+            showspikes=True,
+            spikemode="across+toaxis",
+            spikesnap="cursor",
+            spikethickness=1,
+            spikedash="solid",
+            spikecolor="rgba(144, 202, 249, 0.7)",
+            hoverformat="%b %d, %Y",
+            showgrid=True,
+            gridcolor="rgba(255, 255, 255, 0.08)",
+            showline=True,
+            linecolor="#374151"
+        )
+    else:
+        # Standard mode: clean grid, no vertical crosshair line across chart
+        fig.update_xaxes(
+            showspikes=False,
+            showgrid=True,
+            gridcolor="rgba(255, 255, 255, 0.08)",
+            showline=True,
+            linecolor="#374151"
+        )
+
+    # Style the bottom-most subplot to clearly display Date ticks and Title
+    fig.update_xaxes(
+        showticklabels=True,
+        type="date",
+        tickformat="%b %d, %Y",
+        tickfont=dict(color="#b0bec5", size=11),
+        title_text="Date",
+        title_font=dict(color="#90caf9", size=13),
+        row=rows_total, col=1
+    )
+
     fig.update_yaxes(title_text="Price (USD)", row=1, col=1)
 
     st.plotly_chart(fig, width="stretch")
