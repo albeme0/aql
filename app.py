@@ -286,17 +286,42 @@ with st.sidebar:
 
     st.markdown("---")
     st.subheader("Moving Averages & Bands")
-    show_sma7 = st.toggle("SMA7", value=False)
-    show_sma20 = st.toggle("SMA20", value=True)
-    show_bb20 = st.toggle("BB20", value=True)
-    show_bb20_3s = st.toggle("BB20-3s", value=False)
-    show_sma50 = st.toggle("SMA50", value=False)
-    show_bb50 = st.toggle("BB50", value=False)
-    show_sma100 = st.toggle("SMA100", value=False)
-    show_bb100 = st.toggle("BB100", value=False)
-    show_sma200 = st.toggle("SMA200", value=False)
-    show_bb200 = st.toggle("BB200", value=False)
     
+    st.markdown("<div style='font-size: 13px; font-weight: 600; color: #a0aec0; margin-bottom: 2px;'>Simple Moving Averages (SMA)</div>", unsafe_allow_html=True)
+    selected_smas = st.segmented_control(
+        "SMA Period Selector",
+        options=["7", "20", "50", "100", "200"],
+        default=["20"],
+        selection_mode="multi",
+        key="sma_segmented_btn",
+        label_visibility="collapsed",
+        help="Select Simple Moving Averages to display on chart"
+    ) or []
+
+    st.markdown("<div style='font-size: 13px; font-weight: 600; color: #a0aec0; margin-top: 10px; margin-bottom: 2px;'>Bollinger Bands (BB)</div>", unsafe_allow_html=True)
+    selected_bbs = st.segmented_control(
+        "BB Period Selector",
+        options=["20", "20-3s", "50", "100", "200"],
+        default=["20"],
+        selection_mode="multi",
+        key="bb_segmented_btn",
+        label_visibility="collapsed",
+        help="Select Bollinger Bands to display: 20 (2σ), 20-3s (3σ), 50 (2σ), 100 (2σ), 200 (2σ)"
+    ) or []
+
+    # Map selections to boolean flags
+    show_sma7 = "7" in selected_smas
+    show_sma20 = "20" in selected_smas
+    show_sma50 = "50" in selected_smas
+    show_sma100 = "100" in selected_smas
+    show_sma200 = "200" in selected_smas
+
+    show_bb20 = "20" in selected_bbs
+    show_bb20_3s = "20-3s" in selected_bbs
+    show_bb50 = "50" in selected_bbs
+    show_bb100 = "100" in selected_bbs
+    show_bb200 = "200" in selected_bbs
+
     # Aliases for compatibility
     show_bb_20_2sigma = show_bb20
     show_bb_20_3sigma = show_bb20_3s
@@ -306,29 +331,42 @@ with st.sidebar:
     
     st.markdown("---")  
     st.subheader("Support & Resistance")
-    show_sr = st.toggle("Show Key S/R Levels", value=True)
-    if show_sr:
-        sr_method = st.radio(
-            "S/R Calculation Method",
-            ["Swing High/Low Pivots", "Classic Floor Pivots"],
-            index=0,
-            help="Swing Pivots detects local extrema clustered dynamically. Classic Floor Pivots calculates mathematical pivot points."
-        )
-    else:
-        sr_method = "Swing High/Low Pivots"
+    sr_choice = st.segmented_control(
+        "S/R Method Selector",
+        options=["Off", "Swing Pivots", "Classic Floor"],
+        default="Swing Pivots",
+        key="sr_segmented_btn",
+        label_visibility="collapsed",
+        help="Detect dynamic Swing High/Low levels or calculate Classic Floor Pivots"
+    ) or "Off"
+    show_sr = (sr_choice != "Off")
+    sr_method = "Classic Floor Pivots" if sr_choice == "Classic Floor" else "Swing High/Low Pivots"
 
     st.markdown("---")
     st.subheader("Volume & Momentum")
-    show_volume = st.toggle("Show Trading Volume", value=True)
-    if show_volume:
-        vol_mode = st.radio(
-            "Volume Placement",
-            ["Overlay on Price Chart", "Separate Subplot"],
-            index=0
-        )
-    else:
-        vol_mode = None
-    show_rsi = st.toggle("RSI (14) Panel", value=True)
+    
+    st.markdown("<div style='font-size: 13px; font-weight: 600; color: #a0aec0; margin-bottom: 2px;'>Trading Volume</div>", unsafe_allow_html=True)
+    vol_choice = st.segmented_control(
+        "Volume Placement Selector",
+        options=["Off", "Overlay", "Subplot"],
+        default="Overlay",
+        key="vol_segmented_btn",
+        label_visibility="collapsed",
+        help="Trading Volume placement: Overlay on price chart or in a separate subplot"
+    ) or "Off"
+    show_volume = (vol_choice != "Off")
+    vol_mode = "Separate Subplot" if vol_choice == "Subplot" else ("Overlay on Price Chart" if show_volume else None)
+
+    st.markdown("<div style='font-size: 13px; font-weight: 600; color: #a0aec0; margin-top: 10px; margin-bottom: 2px;'>RSI (14) Oscillator</div>", unsafe_allow_html=True)
+    rsi_choice = st.segmented_control(
+        "RSI Selector",
+        options=["Off", "On"],
+        default="On",
+        key="rsi_segmented_btn",
+        label_visibility="collapsed",
+        help="Display RSI (14) momentum oscillator in a subplot below the price chart"
+    ) or "Off"
+    show_rsi = (rsi_choice == "On")
 
 # ----------------- Timeframe State & Main Dashboard -----------------
 if "timeframe" not in st.session_state or st.session_state["timeframe"] not in PERIOD_OPTIONS:
@@ -436,10 +474,28 @@ else:
     st.markdown(
         """
         <style>
-        div[data-testid="stSegmentedControl"] {
+        /* Top chart period selector: right aligned */
+        [data-testid="stMain"] div[data-testid="stSegmentedControl"] {
             display: flex;
             justify-content: flex-end;
             width: 100%;
+        }
+        /* Sidebar indicator button bars: compact full width */
+        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] {
+            display: flex;
+            justify-content: flex-start;
+            width: 100%;
+        }
+        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] > div {
+            display: flex;
+            width: 100%;
+        }
+        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] button {
+            flex: 1 1 0;
+            min-width: 0;
+            padding: 2px 4px;
+            font-size: 12px;
+            text-align: center;
         }
         </style>
         """,
