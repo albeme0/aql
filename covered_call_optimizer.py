@@ -73,8 +73,7 @@ def calculate_bs_metrics(
         "prob_itm": round(prob_itm, 4),
         "theta_daily": round(theta_daily, 4),
     }
-
-
+    
 # =====================================================================
 # 2. SCANNER & EXPONENTIAL PENALTY SCORING ENGINE
 # =====================================================================
