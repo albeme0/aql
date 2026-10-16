@@ -7,7 +7,10 @@ import yaml
 import logging
 from datetime import datetime, timedelta
 import yfinance as yf
-from downloader import get_raw_prices, get_corporate_actions, get_fundamental_data, get_macro_data, get_ticker_meta
+from downloader import (
+    get_raw_prices, get_corporate_actions, get_fundamental_data,
+    get_macro_data, get_ticker_meta, validate_ticker
+)
 from market_schema import ensure_market_schema, log_run
 
 def _known_tickers(con):
@@ -117,6 +120,11 @@ def sync_ticker_prices(con, ticker: str, start_date_str: str) -> int:
 def sync_single_ticker(con, ticker: str, start_date_str: str = "2010-01-01") -> dict:
     """Sync a single ticker on the fly: prices, corporate actions, and metadata."""
     ticker = ticker.upper().strip()
+    is_valid, validation_msg = validate_ticker(ticker)
+    if not is_valid:
+        logging.warning(f"Rejected invalid ticker '{ticker}': {validation_msg}")
+        return {"ticker": ticker, "rows_added": 0, "meta": {}, "error": validation_msg, "valid": False}
+
     rows = sync_ticker_prices(con, ticker, start_date_str)
     meta = get_ticker_meta(ticker)
     
@@ -128,29 +136,30 @@ def sync_single_ticker(con, ticker: str, start_date_str: str = "2010-01-01") -> 
     except Exception:
         pass
 
-    con.execute("""
-        INSERT INTO portfolio (
-            ticker, security_name, sector, market_cap, dividend_yield,
-            current_unit_cost, active, next_earnings_date, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, now())
-        ON CONFLICT (ticker) DO UPDATE SET
-            security_name = COALESCE(EXCLUDED.security_name, portfolio.security_name),
-            sector = COALESCE(EXCLUDED.sector, portfolio.sector),
-            market_cap = COALESCE(EXCLUDED.market_cap, portfolio.market_cap),
-            dividend_yield = COALESCE(EXCLUDED.dividend_yield, portfolio.dividend_yield),
-            current_unit_cost = COALESCE(EXCLUDED.current_unit_cost, portfolio.current_unit_cost),
-            active = TRUE,
-            next_earnings_date = COALESCE(EXCLUDED.next_earnings_date, portfolio.next_earnings_date),
-            updated_at = now()
-    """, (
-        ticker,
-        meta.get("security_name"),
-        meta.get("sector"),
-        meta.get("market_cap"),
-        meta.get("dividend_yield"),
-        current_unit_cost,
-        meta.get("next_earnings_date")
-    ))
+    if rows > 0 or meta.get("security_name"):
+        con.execute("""
+            INSERT INTO portfolio (
+                ticker, security_name, sector, market_cap, dividend_yield,
+                current_unit_cost, active, next_earnings_date, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, TRUE, ?, now())
+            ON CONFLICT (ticker) DO UPDATE SET
+                security_name = COALESCE(EXCLUDED.security_name, portfolio.security_name),
+                sector = COALESCE(EXCLUDED.sector, portfolio.sector),
+                market_cap = COALESCE(EXCLUDED.market_cap, portfolio.market_cap),
+                dividend_yield = COALESCE(EXCLUDED.dividend_yield, portfolio.dividend_yield),
+                current_unit_cost = COALESCE(EXCLUDED.current_unit_cost, portfolio.current_unit_cost),
+                active = TRUE,
+                next_earnings_date = COALESCE(EXCLUDED.next_earnings_date, portfolio.next_earnings_date),
+                updated_at = now()
+        """, (
+            ticker,
+            meta.get("security_name"),
+            meta.get("sector"),
+            meta.get("market_cap"),
+            meta.get("dividend_yield"),
+            current_unit_cost,
+            meta.get("next_earnings_date")
+        ))
     return {"ticker": ticker, "rows_added": rows, "meta": meta}
 
 
@@ -197,6 +206,9 @@ def run_upsert_pipeline(config_path="config.yaml"):
     if not tickers:
         tickers = _known_tickers(con) or ["AMZN", "TSLA", "MSFT", "NVDA", "META", "AAPL", "AMD", "GOOGL"]
     
+    # Filter out any corrupt or invalid tickers
+    tickers = [t for t in tickers if validate_ticker(t)[0]]
+
     print(f"🔄 Syncing dual-price vectors to {db_path}...")
     for t in tickers:
         # Sync raw prices + corporate actions (full reload on new splits)

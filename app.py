@@ -19,6 +19,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from ingest import sync_single_ticker
+from downloader import validate_ticker
 
 DB_PATH = os.path.join(BASE_DIR, "aql.duckdb")
 
@@ -263,19 +264,25 @@ with st.sidebar:
     new_ticker_input = st.text_input("Ticker Symbol", placeholder="e.g. PLTR, COIN, SPY").upper().strip()
     if st.button("Add to Portfolio", type="primary"):
         if new_ticker_input:
-            with st.spinner(f"Ingesting raw prices, corporate actions & metadata for {new_ticker_input}..."):
-                try:
-                    with duckdb.connect(DB_PATH, config={'access_mode': 'READ_WRITE'}) as con:
-                        res = sync_single_ticker(con, new_ticker_input)
-                    if res.get("rows_added", 0) > 0 or res.get("meta", {}).get("security_name"):
-                        st.cache_data.clear()
-                        st.session_state["selected_ticker"] = new_ticker_input
-                        st.success(f"Added {new_ticker_input} ({res.get('rows_added', 0)} rows synced)!")
-                        st.rerun()
-                    else:
-                        st.error(f"Could not find market data for symbol '{new_ticker_input}'.")
-                except Exception as e:
-                    st.error(f"Failed to add ticker: {e}")
+            with st.spinner(f"Validating '{new_ticker_input}' with Yahoo Finance..."):
+                is_valid, validation_msg = validate_ticker(new_ticker_input)
+            
+            if not is_valid:
+                st.error(f"❌ Cannot add '{new_ticker_input}': {validation_msg}")
+            else:
+                with st.spinner(f"Ingesting raw prices, corporate actions & metadata for {new_ticker_input}..."):
+                    try:
+                        with duckdb.connect(DB_PATH, config={'access_mode': 'READ_WRITE'}) as con:
+                            res = sync_single_ticker(con, new_ticker_input)
+                        if res.get("rows_added", 0) > 0 or res.get("meta", {}).get("security_name"):
+                            st.cache_data.clear()
+                            st.session_state["selected_ticker"] = new_ticker_input
+                            st.success(f"Added {new_ticker_input} ({res.get('rows_added', 0)} rows synced)!")
+                            st.rerun()
+                        else:
+                            st.error(f"Could not ingest market data for symbol '{new_ticker_input}'.")
+                    except Exception as e:
+                        st.error(f"Failed to add ticker: {e}")
         else:
             st.warning("Please enter a valid ticker symbol.")
 
@@ -392,9 +399,12 @@ if df.empty:
     try:
         with st.spinner(f"Syncing data for {selected_ticker}..."):
             with duckdb.connect(DB_PATH, config={'access_mode': 'READ_WRITE'}) as con:
-                sync_single_ticker(con, selected_ticker)
+                res = sync_single_ticker(con, selected_ticker)
         st.cache_data.clear()
-        st.rerun()
+        if res.get("rows_added", 0) > 0:
+            st.rerun()
+        else:
+            st.error(f"Could not retrieve price data for '{selected_ticker}'.")
     except Exception as e:
         st.error(f"Automatic sync failed: {e}")
 else:

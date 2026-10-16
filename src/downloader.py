@@ -206,3 +206,43 @@ def get_ticker_meta(ticker: str) -> dict:
             'dividend_yield': 0.0,
             'next_earnings_date': None
         }
+
+
+def validate_ticker(ticker: str) -> tuple[bool, str]:
+    """
+    Strict validation that ticker is a valid, active symbol via yfinance:
+    1. Checks format (1-10 uppercase chars: alphanumeric, dot, hyphen, caret, equals).
+    2. Explicitly rejects spaces, commas, or emails (@).
+    3. Performs a lightweight query to yfinance (fast_info / history) to confirm
+       the symbol exists and has active market data.
+    Returns (is_valid: bool, message: str).
+    """
+    if not ticker or not isinstance(ticker, str):
+        return False, "Ticker symbol cannot be empty."
+
+    ticker_clean = ticker.upper().strip()
+
+    import re
+    if not re.match(r"^[A-Z0-9\.\-\^=]{1,10}$", ticker_clean):
+        return False, f"Invalid format for '{ticker}'. Symbol must be 1-10 characters (e.g. AAPL, BRK-B, SPY)."
+
+    if "@" in ticker_clean or "," in ticker_clean or " " in ticker_clean:
+        return False, f"Invalid ticker symbol '{ticker}'."
+
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    f = io.StringIO()
+    with redirect_stderr(f), redirect_stdout(f):
+        try:
+            t = yf.Ticker(ticker_clean)
+            # Check fast_info first (fastest, minimal overhead)
+            if t.fast_info.get("currency") is not None or t.fast_info.get("timezone") is not None:
+                return True, "Valid ticker"
+            # Fallback to 5-day historical bar verification
+            hist = t.history(period="5d")
+            if hist is not None and not hist.empty:
+                return True, "Valid ticker"
+            return False, f"Symbol '{ticker_clean}' does not exist or has no market data on Yahoo Finance."
+        except Exception:
+            return False, f"Symbol '{ticker_clean}' not found on Yahoo Finance."
