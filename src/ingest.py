@@ -5,7 +5,8 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import duckdb
 import yaml
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
+from zoneinfo import ZoneInfo
 import yfinance as yf
 from downloader import (
     get_raw_prices, get_corporate_actions, get_fundamental_data,
@@ -13,20 +14,38 @@ from downloader import (
 )
 from market_schema import ensure_market_schema, log_run
 
+OPTIONS_WHEEL_ASSETS = ("MSFT", "TSLA", "AMZN", "NFLX", "ANET", "ARM", "^VIX")
+ET_TZ = ZoneInfo("America/New_York")
+
+
+def _ingest_exclusive_end_date() -> str:
+    """
+    Returns the exclusive `end` date for `yf.download`:
+      - Before 4:15 PM ET on weekdays: excludes today's partial intraday bar.
+      - After 4:15 PM ET or on weekends: includes today's settled EOD bar.
+    """
+    now_et = datetime.now(ET_TZ)
+    if now_et.weekday() >= 5 or now_et.time() >= dt_time(16, 15):
+        return (now_et.date() + timedelta(days=1)).strftime("%Y-%m-%d")
+    return now_et.date().strftime("%Y-%m-%d")
+
+
 def _known_tickers(con):
-    """Tickers already tracked: new price tables, then the pre-migration table, then portfolio."""
+    """Union active tickers across `portfolio_assets`, `portfolio`, and stored price tables."""
+    tracked = set(OPTIONS_WHEEL_ASSETS)
     for query in (
+        "SELECT DISTINCT ticker FROM portfolio_assets WHERE COALESCE(active, TRUE) = TRUE",
+        "SELECT DISTINCT ticker FROM portfolio WHERE COALESCE(active, TRUE) = TRUE",
         "SELECT DISTINCT ticker FROM prices_raw",
         "SELECT DISTINCT ticker FROM daily_prices_legacy",
-        "SELECT DISTINCT ticker FROM portfolio",
     ):
         try:
-            found = sorted(row[0] for row in con.execute(query).fetchall())
-            if found:
-                return found
+            for row in con.execute(query).fetchall():
+                if row and row[0]:
+                    tracked.add(str(row[0]).upper().strip())
         except Exception:
             continue
-    return []
+    return sorted(tracked)
 
 def _insert_prices(con, ticker, df):
     """Insert a raw-price frame (indexed by date) for one ticker. Returns rows added."""
@@ -71,7 +90,7 @@ def sync_ticker_prices(con, ticker: str, start_date_str: str) -> int:
         new_splits = fetched - known
 
     last_date = con.execute("SELECT MAX(date) FROM prices_raw WHERE ticker = ?", [ticker]).fetchone()[0]
-    end_date = datetime.now().strftime('%Y-%m-%d')
+    end_date = _ingest_exclusive_end_date()
 
     # A ticker with no stored rows is a first sync; stored history plus a *new* split needs a
     # full reload because yfinance re-bases all history on a split.
@@ -160,6 +179,17 @@ def sync_single_ticker(con, ticker: str, start_date_str: str = "2010-01-01") -> 
             current_unit_cost,
             meta.get("next_earnings_date")
         ))
+        try:
+            con.execute(
+                """
+                INSERT INTO portfolio_assets (ticker, asset_class, active, updated_at)
+                VALUES (?, ?, TRUE, now())
+                ON CONFLICT (ticker) DO UPDATE SET active = TRUE, updated_at = now()
+                """,
+                (ticker, "INDEX" if ticker.startswith("^") else "EQUITY"),
+            )
+        except Exception:
+            pass
     return {"ticker": ticker, "rows_added": rows, "meta": meta}
 
 
@@ -202,10 +232,13 @@ def run_upsert_pipeline(config_path="config.yaml"):
     # Create/migrate tables and views first so the ticker fallback below can see legacy data.
     ensure_market_schema(con)
 
-    # Fallback to existing tickers in the database if the config portfolio is empty
+    # Fallback to existing tickers in the database if the config portfolio is empty,
+    # and always guarantee OPTIONS_WHEEL_ASSETS remain tracked.
     if not tickers:
-        tickers = _known_tickers(con) or ["AMZN", "TSLA", "MSFT", "NVDA", "META", "AAPL", "AMD", "GOOGL"]
-    
+        tickers = _known_tickers(con)
+    else:
+        tickers = sorted(set(tickers) | set(_known_tickers(con)))
+
     # Filter out any corrupt or invalid tickers
     tickers = [t for t in tickers if validate_ticker(t)[0]]
 
@@ -218,30 +251,31 @@ def run_upsert_pipeline(config_path="config.yaml"):
             logging.error(f"Error syncing prices for {t}: {e}")
             print(f"  ❌ Error syncing prices for {t}: {e}")
             log_run(con, "ingest_prices", t, "error", 0, str(e))
-            
-        # Sync fundamentals
-        print(f"  🔄 Syncing fundamentals for {t}...")
-        try:
-            df_fund = get_fundamental_data(t)
-            if df_fund is not None and not df_fund.empty:
-                con.execute("INSERT OR IGNORE INTO fundamentals SELECT * FROM df_fund")
-                print(f"  ✅ Ticker {t} fundamentals synchronized.")
-            else:
-                print(f"  ⚠️ No fundamentals found for {t}.")
-        except Exception as e:
-            logging.error(f"Error syncing fundamentals for {t}: {e}")
-            print(f"  ❌ Error syncing fundamentals for {t}: {e}")
-            
+
+        # Sync fundamentals (skip market indices like ^VIX)
+        if not t.startswith("^"):
+            print(f"  🔄 Syncing fundamentals for {t}...")
+            try:
+                df_fund = get_fundamental_data(t)
+                if df_fund is not None and not df_fund.empty:
+                    con.execute("INSERT OR IGNORE INTO fundamentals SELECT * FROM df_fund")
+                    print(f"  ✅ Ticker {t} fundamentals synchronized.")
+                else:
+                    print(f"  ⚠️ No fundamentals found for {t}.")
+            except Exception as e:
+                logging.error(f"Error syncing fundamentals for {t}: {e}")
+                print(f"  ❌ Error syncing fundamentals for {t}: {e}")
+
     print(f"📊 Syncing portfolio metadata table in {db_path}...")
     initial_capital = config.get("backtest", {}).get("initial_capital", 10000)
-    
+
     for t in tickers:
         meta = get_ticker_meta(t)
-        
+
         # Get latest close price from daily_prices table
         current_unit_cost = None
         try:
-            res = con.execute(f"SELECT close FROM daily_prices WHERE ticker = '{t}' ORDER BY date DESC LIMIT 1").fetchone()
+            res = con.execute("SELECT close FROM daily_prices WHERE ticker = ? ORDER BY date DESC LIMIT 1", [t]).fetchone()
             if res:
                 current_unit_cost = res[0]
         except Exception:

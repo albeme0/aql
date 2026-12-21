@@ -317,3 +317,73 @@ PROMPT FOR GENERATION CODE ASSISTANT:
    - `uv run src/ingest.py` (To sync the database historical cache)
    - `uv run src/strategies/pairs_arb.py` (To run the Polars multi-core statistical screen)
 5. Provide a confirmation message once 'aql.duckdb' successfully initializes and populates.
+
+
+---
+
+## ⚙️ Delta #6: 6,000-Share Covered Option & High-Basis Wheel Engine (`src/strategies/options_wheel/`)
+
+### 1. Dual-Database Isolation & Dual-Price Vector Architecture
+- **`aql.duckdb` (Read-Only Analytical Time-Series Brain):** Opened exclusively with `read_only=True` and zero-copy Polars (`.pl()`) by options analytics when `MAX(date)` matches the active NYSE session (seamlessly falling back to `yfinance` intraday bars during active trading hours).
+  - **Raw unadjusted `close`** is used for real-world option chain strike matching, live spot moneyness, and IRS § 1092 Qualified Covered Call (`Strike >= Spot`, `DTE > 30`) checks.
+  - **Split- & dividend-adjusted `adj_close`** (and scaled OHLC ratios) is used for 10d/30d Yang-Zhang Realized Volatility, 50-DMA extensions, 14-day Wilder RSI, and 5-year `vectorbt` parameter sweeps.
+- **`data/options_brier_ledger.db` (Isolated SQLite WAL Transactional Ledger):** Configured with `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;` and excluded via `.gitignore`. Houses the 6 transactional tables (`ticker_rules`, `positions`, `brier_ledger`, `escrow_ledger`, `portfolio_meta`, `alert_dispatch_log`) for concurrent access across Streamlit, `crontab` scans, and the 24/7 Discord agent.
+
+### 2. Environment Variables (`.env`)
+Copy `.env.example` to `.env` and configure:
+```bash
+OPTIONS_DB_PATH=data/options_brier_ledger.db
+AQL_DUCKDB_PATH=aql.duckdb
+OPTIONS_WEBHOOK_URL=https://discord.com/api/webhooks/...
+DISCORD_BOT_TOKEN=...
+DISCORD_ALERT_CHANNEL=...
+GEMINI_API_KEY=...
+```
+
+### 3. Ledger Initialization, Tier Calibration & CLI Operations
+```bash
+# Initialize SQLite WAL schema & seed 6,000-share Low-Basis Core + High-Basis Wheel holdings
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/portfolio_regime_monitor.py init
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/portfolio_manager.py init-book
+
+# Calibrate 5-year empirical tiers, Hybrid 35/49/35/42 DTEs, and 3.0% Core Escrow watermark
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/portfolio_manager.py calibrate-tiers --years 5
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/backtest_intraday_dte_tradeoff.py --apply-winner
+
+# On-demand dry-run of the twice-daily intraday advisor
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/daily_intraday_advisor.py --session manual --force --always-notify
+
+# Run the 20-check offline invariant verification suite
+uv run pytest -v tests/test_strategy_invariants.py
+```
+
+### 4. Tailscale Streamlit Dashboard & 24/7 Discord / Gemini Agent
+Bind the unified AQL + Options Wheel Streamlit dashboard strictly to your Tailscale Mesh VPN IP (`100.x.y.z`) on port `8501`:
+```bash
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run streamlit run app.py --server.address <TAILSCALE_IP> --server.port 8501
+```
+
+Launch the persistent Discord `/options` slash-command & Gemini 2.5 Pro tool-calling bot (`OPTIONS_WEBHOOK_URL`, `DISCORD_BOT_TOKEN`, `GEMINI_API_KEY`):
+```bash
+OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/options_agent_bot.py
+```
+
+### 5. Mac mini M4 `crontab` Schedule (`CRON_TZ=America/New_York`) & Nightly SQLite Backup
+```cron
+CRON_TZ=America/New_York
+
+# 10:30 AM ET (Open + 1h) weekday intraday scan
+30 10 * * 1-5 cd /Users/alb/alb_repos/aql && OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/daily_intraday_advisor.py --session morning >> logs/options_advisor.log 2>&1
+
+# 3:00 PM ET (Close - 1h) weekday intraday scan
+00 15 * * 1-5 cd /Users/alb/alb_repos/aql && OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/daily_intraday_advisor.py --session afternoon >> logs/options_advisor.log 2>&1
+
+# 12:00 PM ET NYSE Christmas Eve early-close afternoon scan (1:00 PM ET close)
+00 12 24 12 * cd /Users/alb/alb_repos/aql && OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/daily_intraday_advisor.py --session afternoon >> logs/options_advisor.log 2>&1
+
+# Saturday 11:30 AM ET VRP regime, Escrow watermark & Brier calibration audit
+30 11 * * 6 cd /Users/alb/alb_repos/aql && OPTIONS_DB_PATH=data/options_brier_ledger.db uv run src/strategies/options_wheel/portfolio_regime_monitor.py weekend-report >> logs/options_weekend.log 2>&1
+
+# Nightly 11:45 PM ET atomic online SQLite WAL backup + AQL DuckDB EOD sync
+45 23 * * 1-5 cd /Users/alb/alb_repos/aql && ./scripts/backup_options_ledger.sh && uv run src/ingest.py >> logs/nightly_sync.log 2>&1
+```

@@ -77,6 +77,52 @@ def ensure_market_schema(con):
     con.execute("ALTER TABLE portfolio ADD COLUMN IF NOT EXISTS next_earnings_date DATE;")
     con.execute("ALTER TABLE portfolio ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT current_timestamp;")
 
+    # Canonical asset registry (`portfolio_assets`) keeping Core, Wheel, and ^VIX tracked for incremental ingestion
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS portfolio_assets (
+            ticker VARCHAR PRIMARY KEY,
+            asset_class VARCHAR DEFAULT 'EQUITY',
+            sleeve_policy VARCHAR DEFAULT 'CORE',
+            active BOOLEAN DEFAULT TRUE,
+            options_enabled BOOLEAN DEFAULT FALSE,
+            updated_at TIMESTAMP DEFAULT current_timestamp
+        );
+    """)
+    options_wheel_seeds = [
+        ("MSFT", "EQUITY", "LOW_BASIS_CORE", True, True),
+        ("TSLA", "EQUITY", "LOW_BASIS_CORE", True, True),
+        ("AMZN", "EQUITY", "LOW_BASIS_CORE", True, True),
+        ("NFLX", "EQUITY", "LOW_BASIS_CORE", True, True),
+        ("ANET", "EQUITY", "HIGH_BASIS_WHEEL", True, True),
+        ("ARM",  "EQUITY", "HIGH_BASIS_WHEEL", True, True),
+        ("^VIX", "INDEX",  "VOL_BENCHMARK", True, False),
+    ]
+    for sym, a_cls, policy, is_act, opt_en in options_wheel_seeds:
+        con.execute(
+            """
+            INSERT INTO portfolio_assets (ticker, asset_class, sleeve_policy, active, options_enabled, updated_at)
+            VALUES (?, ?, ?, ?, ?, now())
+            ON CONFLICT (ticker) DO UPDATE SET
+                asset_class = EXCLUDED.asset_class,
+                sleeve_policy = EXCLUDED.sleeve_policy,
+                active = TRUE,
+                options_enabled = EXCLUDED.options_enabled,
+                updated_at = now()
+            """,
+            [sym, a_cls, policy, is_act, opt_en],
+        )
+        con.execute(
+            """
+            INSERT INTO portfolio (ticker, security_name, active, options_enabled, updated_at)
+            VALUES (?, ?, TRUE, ?, now())
+            ON CONFLICT (ticker) DO UPDATE SET
+                active = TRUE,
+                options_enabled = EXCLUDED.options_enabled OR COALESCE(portfolio.options_enabled, FALSE),
+                updated_at = now()
+            """,
+            [sym, sym, opt_en],
+        )
+
     # The legacy table stored prices already adjusted at download time (close == adj_close),
     # so it cannot be converted in place. Keep it for reference and rebuild from yfinance.
     if _object_type(con, "daily_prices") == "BASE TABLE":

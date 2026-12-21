@@ -3,13 +3,16 @@ import sys
 import os
 from datetime import datetime, timedelta, date
 
-# Ensure root directory and src are in path
+# Ensure root directory, src, and options_wheel strategy package are in path
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.append(BASE_DIR)
 SRC_DIR = os.path.join(BASE_DIR, "src")
 if SRC_DIR not in sys.path:
     sys.path.append(SRC_DIR)
+OPTIONS_WHEEL_DIR = os.path.join(SRC_DIR, "strategies", "options_wheel")
+if OPTIONS_WHEEL_DIR not in sys.path:
+    sys.path.append(OPTIONS_WHEEL_DIR)
 
 import streamlit as st
 import duckdb
@@ -20,10 +23,18 @@ from plotly.subplots import make_subplots
 
 from ingest import sync_single_ticker
 from downloader import validate_ticker
+from brier_dashboard_tab import render_brier_calibration_tab
+from roll_evaluator_tab import render_tax_roll_evaluator_tab
+from optimize_vrp_delta_surface import render_parameter_surface_tab
+from portfolio_manager import ensure_portfolio_manager_schema, list_portfolio_holdings
 
 DB_PATH = os.path.join(BASE_DIR, "aql.duckdb")
+OPTIONS_DB_PATH = os.getenv("OPTIONS_DB_PATH", os.path.join(BASE_DIR, "data", "options_brier_ledger.db"))
+if os.path.dirname(OPTIONS_DB_PATH):
+    os.makedirs(os.path.dirname(OPTIONS_DB_PATH), exist_ok=True)
+ensure_portfolio_manager_schema(OPTIONS_DB_PATH)
 
-st.set_page_config(page_title="AQL Stock & Indicator Chart", layout="wide")
+st.set_page_config(page_title="AQL — Quant Lab & Covered Option Wheel Desk", layout="wide")
 
 # ----------------- Database Query Helpers (Ephemeral Connections) -----------------
 PERIOD_OPTIONS = ["max", "10y", "5y", "2y", "1y", "6mo", "3mo"]
@@ -386,613 +397,644 @@ with st.sidebar:
         help="Standard: Lightweight native hover. Crosshair Timeline: Vertical line down to timeline with date pop-up badge."
     ) or "Standard"
 
-# ----------------- Timeframe State & Main Dashboard -----------------
-if "timeframe" not in st.session_state or st.session_state["timeframe"] not in PERIOD_OPTIONS:
-    st.session_state["timeframe"] = "6mo"
+    st.markdown("---")
+    with st.expander("⚙️ 6,000-Share Core + Wheel Book", expanded=False):
+        st.caption(f"SQLite WAL Ledger: `{os.path.relpath(OPTIONS_DB_PATH, BASE_DIR)}`")
+        _wheel_holdings_df = list_portfolio_holdings(OPTIONS_DB_PATH, verbose=False)
+        if not _wheel_holdings_df.empty:
+            st.dataframe(
+                _wheel_holdings_df[["ticker", "policy", "shares_owned", "tier_slots", "dte"]],
+                hide_index=True,
+                width="stretch",
+            )
 
-timeframe = st.session_state["timeframe"]
-meta = get_ticker_meta(selected_ticker)
-df = fetch_stock_data_from_db(selected_ticker, timeframe)
+# ----------------- Top-Level AQL Workspace & Options Wheel Tabs -----------------
+tab_chart, tab_vrp, tab_roll, tab_surf = st.tabs(
+    [
+        "📈 Stock & Indicator Chart",
+        "📡 Live VRP, Brier & Escrow",
+        "🔄 Tax-Equivalence Roll & Wheel",
+        "🏔️ 2D Delta × VRP Surface",
+    ]
+)
 
-if df.empty:
-    st.warning(f"No price data available in database for **{selected_ticker}**. Attempting automatic sync...")
-    try:
-        with st.spinner(f"Syncing data for {selected_ticker}..."):
-            with duckdb.connect(DB_PATH, config={'access_mode': 'READ_WRITE'}) as con:
-                res = sync_single_ticker(con, selected_ticker)
-        st.cache_data.clear()
-        if res.get("rows_added", 0) > 0:
-            st.rerun()
-        else:
-            st.error(f"Could not retrieve price data for '{selected_ticker}'.")
-    except Exception as e:
-        st.error(f"Automatic sync failed: {e}")
-else:
-    # ----------------- Price Column Selection (Adjusted vs Raw) -----------------
-    is_adj = (chart_basis == "Split & Dividend Adjusted")
-    c_open = df["adj_open"] if is_adj and "adj_open" in df.columns else df["open"]
-    c_high = df["adj_high"] if is_adj and "adj_high" in df.columns else df["high"]
-    c_low = df["adj_low"] if is_adj and "adj_low" in df.columns else df["low"]
-    c_close = df["adj_close"] if is_adj and "adj_close" in df.columns else df["close"]
+with tab_chart:
+    # ----------------- Timeframe State & Main Dashboard -----------------
+    if "timeframe" not in st.session_state or st.session_state["timeframe"] not in PERIOD_OPTIONS:
+        st.session_state["timeframe"] = "6mo"
 
-    # Latest Price & Daily Change calculation
-    latest_close = c_close.iloc[-1]
-    prev_close = c_close.iloc[-2] if len(df) > 1 else latest_close
-    chg_dollar = latest_close - prev_close
-    chg_pct = (chg_dollar / prev_close) * 100 if prev_close else 0.0
+    timeframe = st.session_state["timeframe"]
+    meta = get_ticker_meta(selected_ticker)
+    df = fetch_stock_data_from_db(selected_ticker, timeframe)
 
-    # Support & Resistance Calculation
-    sr_data = calculate_support_resistance(df, is_adj=is_adj, method=sr_method) if show_sr else None
-
-    # Earnings Date Badge & Countdown
-    next_earnings = meta.get("next_earnings_date")
-    if next_earnings:
-        if isinstance(next_earnings, str):
-            next_earnings = datetime.strptime(next_earnings, "%Y-%m-%d").date()
-        today = datetime.now().date()
-        days_to_earnings = (next_earnings - today).days
-        
-        if days_to_earnings >= 0:
-            if days_to_earnings <= 14:
-                earnings_badge = f"⚠️ **Next Earnings:** {next_earnings.strftime('%b %d, %Y')} (**{days_to_earnings} days** - *Imminent IV Expansion*)"
-                badge_color = "#ff9800"
+    if df.empty:
+        st.warning(f"No price data available in database for **{selected_ticker}**. Attempting automatic sync...")
+        try:
+            with st.spinner(f"Syncing data for {selected_ticker}..."):
+                with duckdb.connect(DB_PATH, config={'access_mode': 'READ_WRITE'}) as con:
+                    res = sync_single_ticker(con, selected_ticker)
+            st.cache_data.clear()
+            if res.get("rows_added", 0) > 0:
+                st.rerun()
             else:
-                earnings_badge = f"📅 **Next Earnings:** {next_earnings.strftime('%b %d, %Y')} (in {days_to_earnings} days)"
-                badge_color = "#2e7d32"
+                st.error(f"Could not retrieve price data for '{selected_ticker}'.")
+        except Exception as e:
+            st.error(f"Automatic sync failed: {e}")
+    else:
+        # ----------------- Price Column Selection (Adjusted vs Raw) -----------------
+        is_adj = (chart_basis == "Split & Dividend Adjusted")
+        c_open = df["adj_open"] if is_adj and "adj_open" in df.columns else df["open"]
+        c_high = df["adj_high"] if is_adj and "adj_high" in df.columns else df["high"]
+        c_low = df["adj_low"] if is_adj and "adj_low" in df.columns else df["low"]
+        c_close = df["adj_close"] if is_adj and "adj_close" in df.columns else df["close"]
+
+        # Latest Price & Daily Change calculation
+        latest_close = c_close.iloc[-1]
+        prev_close = c_close.iloc[-2] if len(df) > 1 else latest_close
+        chg_dollar = latest_close - prev_close
+        chg_pct = (chg_dollar / prev_close) * 100 if prev_close else 0.0
+
+        # Support & Resistance Calculation
+        sr_data = calculate_support_resistance(df, is_adj=is_adj, method=sr_method) if show_sr else None
+
+        # Earnings Date Badge & Countdown
+        next_earnings = meta.get("next_earnings_date")
+        if next_earnings:
+            if isinstance(next_earnings, str):
+                next_earnings = datetime.strptime(next_earnings, "%Y-%m-%d").date()
+            today = datetime.now().date()
+            days_to_earnings = (next_earnings - today).days
+
+            if days_to_earnings >= 0:
+                if days_to_earnings <= 14:
+                    earnings_badge = f"⚠️ **Next Earnings:** {next_earnings.strftime('%b %d, %Y')} (**{days_to_earnings} days** - *Imminent IV Expansion*)"
+                    badge_color = "#ff9800"
+                else:
+                    earnings_badge = f"📅 **Next Earnings:** {next_earnings.strftime('%b %d, %Y')} (in {days_to_earnings} days)"
+                    badge_color = "#2e7d32"
+            else:
+                earnings_badge = f"📅 **Last Earnings:** {next_earnings.strftime('%b %d, %Y')}"
+                badge_color = "#616161"
         else:
-            earnings_badge = f"📅 **Last Earnings:** {next_earnings.strftime('%b %d, %Y')}"
-            badge_color = "#616161"
-    else:
-        earnings_badge = "📅 **Next Earnings:** Date TBD"
-        badge_color = "#424242"
+            earnings_badge = "📅 **Next Earnings:** Date TBD"
+            badge_color = "#424242"
 
-    # Header Layout
-    if show_sr and sr_data and (sr_data.get("nearest_r") or sr_data.get("nearest_s")):
-        h_col1, h_col2, h_col3, h_col4 = st.columns([2, 1.1, 1.3, 1.6])
-    else:
-        h_col1, h_col2, h_col4 = st.columns([2, 1.2, 1.8])
-        h_col3 = None
+        # Header Layout
+        if show_sr and sr_data and (sr_data.get("nearest_r") or sr_data.get("nearest_s")):
+            h_col1, h_col2, h_col3, h_col4 = st.columns([2, 1.1, 1.3, 1.6])
+        else:
+            h_col1, h_col2, h_col4 = st.columns([2, 1.2, 1.8])
+            h_col3 = None
 
-    with h_col1:
-        st.title(f"📊 {meta.get('security_name', selected_ticker)} ({selected_ticker})")
-        st.caption(f"Sector: **{meta.get('sector', 'Unknown')}** | Market Cap: **${meta.get('market_cap', 0):,.0f}** | Div Yield: **{meta.get('dividend_yield', 0):.2f}%**")
-    
-    with h_col2:
-        st.metric(
-            label="Latest Close",
-            value=f"${latest_close:,.2f}",
-            delta=f"{chg_dollar:+,.2f} ({chg_pct:+.2f}%)"
-        )
-        
-    if h_col3:
-        with h_col3:
-            nr = sr_data.get("nearest_r")
-            ns = sr_data.get("nearest_s")
-            r_html = f"<div style='color: #ef5350; font-weight: 600; font-size: 13px;'>🔴 {nr['name']}: ${nr['price']:,.2f} <small style='color: #ff8a80;'>({nr['dist_pct']:+.1f}%)</small></div>" if nr else "<div style='color: #888; font-size: 13px;'>R: None</div>"
-            s_html = f"<div style='color: #26a69a; font-weight: 600; font-size: 13px;'>🟢 {ns['name']}: ${ns['price']:,.2f} <small style='color: #80cbc4;'>({ns['dist_pct']:+.1f}%)</small></div>" if ns else "<div style='color: #888; font-size: 13px;'>S: None</div>"
+        with h_col1:
+            st.title(f"📊 {meta.get('security_name', selected_ticker)} ({selected_ticker})")
+            st.caption(f"Sector: **{meta.get('sector', 'Unknown')}** | Market Cap: **${meta.get('market_cap', 0):,.0f}** | Div Yield: **{meta.get('dividend_yield', 0):.2f}%**")
+
+        with h_col2:
+            st.metric(
+                label="Latest Close",
+                value=f"${latest_close:,.2f}",
+                delta=f"{chg_dollar:+,.2f} ({chg_pct:+.2f}%)"
+            )
+
+        if h_col3:
+            with h_col3:
+                nr = sr_data.get("nearest_r")
+                ns = sr_data.get("nearest_s")
+                r_html = f"<div style='color: #ef5350; font-weight: 600; font-size: 13px;'>🔴 {nr['name']}: ${nr['price']:,.2f} <small style='color: #ff8a80;'>({nr['dist_pct']:+.1f}%)</small></div>" if nr else "<div style='color: #888; font-size: 13px;'>R: None</div>"
+                s_html = f"<div style='color: #26a69a; font-weight: 600; font-size: 13px;'>🟢 {ns['name']}: ${ns['price']:,.2f} <small style='color: #80cbc4;'>({ns['dist_pct']:+.1f}%)</small></div>" if ns else "<div style='color: #888; font-size: 13px;'>S: None</div>"
+                st.markdown(
+                    f"""
+                    <div style="background-color: #1e222d; border: 1px solid #363c4e; border-radius: 8px; padding: 10px 14px; margin-top: 10px;">
+                        <div style="font-size: 11px; text-transform: uppercase; color: #90a4ae; font-weight: 600; margin-bottom: 2px;">Nearest Key S / R</div>
+                        {r_html}
+                        {s_html}
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+
+        with h_col4:
             st.markdown(
                 f"""
-                <div style="background-color: #1e222d; border: 1px solid #363c4e; border-radius: 8px; padding: 10px 14px; margin-top: 10px;">
-                    <div style="font-size: 11px; text-transform: uppercase; color: #90a4ae; font-weight: 600; margin-bottom: 2px;">Nearest Key S / R</div>
-                    {r_html}
-                    {s_html}
+                <div style="background-color: {badge_color}; color: white; padding: 12px 16px; border-radius: 8px; margin-top: 15px; font-size: 15px; text-align: center;">
+                    {earnings_badge}
                 </div>
                 """,
                 unsafe_allow_html=True
             )
 
-    with h_col4:
+        # ----------------- Top Right Period Selector Buttons (Above Figure & Below Legenda) -----------------
         st.markdown(
-            f"""
-            <div style="background-color: {badge_color}; color: white; padding: 12px 16px; border-radius: 8px; margin-top: 15px; font-size: 15px; text-align: center;">
-                {earnings_badge}
-            </div>
+            """
+            <style>
+            /* Top chart period selector: right aligned */
+            [data-testid="stMain"] div[data-testid="stSegmentedControl"] {
+                display: flex;
+                justify-content: flex-end;
+                width: 100%;
+            }
+            /* Sidebar indicator button bars: compact full width */
+            [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] {
+                display: flex;
+                justify-content: flex-start;
+                width: 100%;
+            }
+            [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] > div {
+                display: flex;
+                width: 100%;
+            }
+            [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] button {
+                flex: 1 1 0;
+                min-width: 0;
+                padding: 2px 4px;
+                font-size: 12px;
+                text-align: center;
+            }
+            </style>
             """,
             unsafe_allow_html=True
         )
-
-    # ----------------- Top Right Period Selector Buttons (Above Figure & Below Legenda) -----------------
-    st.markdown(
-        """
-        <style>
-        /* Top chart period selector: right aligned */
-        [data-testid="stMain"] div[data-testid="stSegmentedControl"] {
-            display: flex;
-            justify-content: flex-end;
-            width: 100%;
-        }
-        /* Sidebar indicator button bars: compact full width */
-        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] {
-            display: flex;
-            justify-content: flex-start;
-            width: 100%;
-        }
-        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] > div {
-            display: flex;
-            width: 100%;
-        }
-        [data-testid="stSidebar"] div[data-testid="stSegmentedControl"] button {
-            flex: 1 1 0;
-            min-width: 0;
-            padding: 2px 4px;
-            font-size: 12px;
-            text-align: center;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True
-    )
-    col_active_info, col_period_buttons = st.columns([1.2, 1.8])
-    with col_active_info:
-        st.markdown(
-            f"<div style='font-size: 14px; color: #888888; padding-top: 8px;'>"
-            f"Active Period: <b style='color: #4fc3f7;'>{timeframe.upper()}</b> &bull; "
-            f"Basis: <b style='color: #ffffff;'>{'Adjusted' if chart_basis == 'Split & Dividend Adjusted' else 'Raw'}</b>"
-            f"</div>",
-            unsafe_allow_html=True
-        )
-    with col_period_buttons:
-        top_period = st.segmented_control(
-            "Chart Period Selector",
-            options=PERIOD_OPTIONS,
-            default=timeframe,
-            key="top_period_btn",
-            label_visibility="collapsed"
-        )
-        if top_period and top_period != st.session_state["timeframe"]:
-            st.session_state["timeframe"] = top_period
-            st.rerun()
-
-    # Price columns (c_open, c_high, c_low, c_close, is_adj) were resolved above for header metrics
-
-    # Calculate RSI
-    if show_rsi:
-        df["RSI"] = calculate_rsi(c_close, period=14)
-
-    # Dynamic Volume colors
-    vol_colors = [
-        "rgba(38, 166, 154, 0.45)" if c >= o else "rgba(239, 83, 80, 0.45)"
-        for c, o in zip(c_close, c_open)
-    ]
-
-    # ----------------- Dynamic Subplot Architecture -----------------
-    row_titles = [f"{selected_ticker} Price Action ({'Adjusted' if is_adj else 'Raw'})"]
-    specs = [[{"secondary_y": (show_volume and vol_mode == "Overlay on Price Chart")}]]
-    row_heights = [0.7]
-
-    has_vol_subplot = show_volume and (vol_mode == "Separate Subplot")
-
-    if has_vol_subplot and show_rsi:
-        rows_total = 3
-        vol_row = 2
-        rsi_row = 3
-        row_heights = [0.60, 0.20, 0.20]
-        row_titles.extend(["Volume", "RSI (14)"])
-        specs.extend([[{}], [{}]])
-        chart_height = 800
-    elif has_vol_subplot and not show_rsi:
-        rows_total = 2
-        vol_row = 2
-        rsi_row = None
-        row_heights = [0.75, 0.25]
-        row_titles.append("Volume")
-        specs.append([{}])
-        chart_height = 650
-    elif not has_vol_subplot and show_rsi:
-        rows_total = 2
-        vol_row = 1
-        rsi_row = 2
-        row_heights = [0.75, 0.25]
-        row_titles.append("RSI (14)")
-        specs.append([{}])
-        chart_height = 650
-    else:
-        rows_total = 1
-        vol_row = 1
-        rsi_row = None
-        row_heights = [1.0]
-        chart_height = 550
-
-    fig = make_subplots(
-        rows=rows_total,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.03,
-        row_heights=row_heights,
-        subplot_titles=row_titles,
-        specs=specs
-    )
-
-    # ----------------- 1. Price Traces (Row 1) -----------------
-    # Bollinger Bands (20, 2σ) - Blue
-    if show_bb20 and "bb_upper_20_2" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_upper_20_2"],
-                mode="lines", name="Upper BB (20, 2σ)",
-                line=dict(color="rgba(33, 150, 243, 0.6)", width=1),
-                hovertemplate="Upper BB (20, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_lower_20_2"],
-                mode="lines", name="Lower BB (20, 2σ)",
-                line=dict(color="rgba(33, 150, 243, 0.6)", width=1),
-                fill="tonexty", fillcolor="rgba(33, 150, 243, 0.08)",
-                hoveron="points",
-                hovertemplate="Lower BB (20, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_mid_20"],
-                mode="lines", name="BB Mid (20)",
-                line=dict(color="rgba(33, 150, 243, 0.9)", width=1, dash="dot"),
-                hovertemplate="BB Mid (20): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    # Bollinger Bands (20, 3σ) - Blue Dash
-    if show_bb20_3s and "bb_upper_20_3" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_upper_20_3"],
-                mode="lines", name="Upper BB (20, 3σ)",
-                line=dict(color="rgba(33, 150, 243, 0.5)", width=1, dash="dash"),
-                hovertemplate="Upper BB (20, 3σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_lower_20_3"],
-                mode="lines", name="Lower BB (20, 3σ)",
-                line=dict(color="rgba(33, 150, 243, 0.5)", width=1, dash="dash"),
-                fill="tonexty", fillcolor="rgba(33, 150, 243, 0.04)",
-                hoveron="points",
-                hovertemplate="Lower BB (20, 3σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    # Bollinger Bands (50, 2σ) - Green
-    if show_bb50 and "bb_upper_50_2" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_upper_50_2"],
-                mode="lines", name="Upper BB (50, 2σ)",
-                line=dict(color="rgba(76, 175, 80, 0.6)", width=1),
-                hovertemplate="Upper BB (50, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_lower_50_2"],
-                mode="lines", name="Lower BB (50, 2σ)",
-                line=dict(color="rgba(76, 175, 80, 0.6)", width=1),
-                fill="tonexty", fillcolor="rgba(76, 175, 80, 0.06)",
-                hoveron="points",
-                hovertemplate="Lower BB (50, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_mid_50"],
-                mode="lines", name="BB Mid (50)",
-                line=dict(color="rgba(76, 175, 80, 0.9)", width=1, dash="dot"),
-                hovertemplate="BB Mid (50): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    # Bollinger Bands (100, 2σ) - Yellow #ffd600
-    if show_bb100 and "bb_upper_100_2" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_upper_100_2"],
-                mode="lines", name="Upper BB (100, 2σ)",
-                line=dict(color="rgba(255, 214, 0, 0.65)", width=1),
-                hovertemplate="Upper BB (100, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_lower_100_2"],
-                mode="lines", name="Lower BB (100, 2σ)",
-                line=dict(color="rgba(255, 214, 0, 0.65)", width=1),
-                fill="tonexty", fillcolor="rgba(255, 214, 0, 0.07)",
-                hoveron="points",
-                hovertemplate="Lower BB (100, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_mid_100"],
-                mode="lines", name="BB Mid (100)",
-                line=dict(color="rgba(255, 214, 0, 0.95)", width=1, dash="dot"),
-                hovertemplate="BB Mid (100): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    # Bollinger Bands (200, 2σ) - Red #f44336
-    if show_bb200 and "bb_upper_200_2" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_upper_200_2"],
-                mode="lines", name="Upper BB (200, 2σ)",
-                line=dict(color="rgba(244, 67, 54, 0.6)", width=1),
-                hovertemplate="Upper BB (200, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_lower_200_2"],
-                mode="lines", name="Lower BB (200, 2σ)",
-                line=dict(color="rgba(244, 67, 54, 0.6)", width=1),
-                fill="tonexty", fillcolor="rgba(244, 67, 54, 0.06)",
-                hoveron="points",
-                hovertemplate="Lower BB (200, 2σ): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["bb_mid_200"],
-                mode="lines", name="BB Mid (200)",
-                line=dict(color="rgba(244, 67, 54, 0.9)", width=1, dash="dot"),
-                hovertemplate="BB Mid (200): $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    # Moving Averages
-    if show_sma7 and "sma_7" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["sma_7"],
-                mode="lines", name="7 SMA",
-                line=dict(color="#9c27b0", width=1.5),
-                hovertemplate="7 SMA: $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-    
-    if show_sma20 and "sma_20" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["sma_20"],
-                mode="lines", name="20 SMA",
-                line=dict(color="#2196f3", width=1.5),
-                hovertemplate="20 SMA: $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    if show_sma50 and "sma_50" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["sma_50"],
-                mode="lines", name="50 SMA",
-                line=dict(color="#4caf50", width=1.5),
-                hovertemplate="50 SMA: $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    if show_sma100 and "sma_100" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["sma_100"],
-                mode="lines", name="100 SMA",
-                line=dict(color="#ffd600", width=1.5),
-                hovertemplate="100 SMA: $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-    if show_sma200 and "sma_200" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["sma_200"],
-                mode="lines", name="200 SMA",
-                line=dict(color="#f44336", width=1.5),
-                hovertemplate="200 SMA: $%{y:,.2f}<extra></extra>"
-            ),
-            row=1, col=1
-        )
-
-
-    # Candlestick Trace
-    fig.add_trace(
-        go.Candlestick(
-            x=df.index,
-            open=c_open, high=c_high, low=c_low, close=c_close,
-            name="Candlesticks",
-            increasing_line_color="#26a69a", decreasing_line_color="#ef5350",
-            hovertemplate=(
-                "Open: $%{open:,.2f}<br>"
-                "High: $%{high:,.2f}<br>"
-                "Low: $%{low:,.2f}<br>"
-                "Close: $%{close:,.2f}<br>"
-                "Date: %{x|%b %d, %Y}"
-                "<extra></extra>"
+        col_active_info, col_period_buttons = st.columns([1.2, 1.8])
+        with col_active_info:
+            st.markdown(
+                f"<div style='font-size: 14px; color: #888888; padding-top: 8px;'>"
+                f"Active Period: <b style='color: #4fc3f7;'>{timeframe.upper()}</b> &bull; "
+                f"Basis: <b style='color: #ffffff;'>{'Adjusted' if chart_basis == 'Split & Dividend Adjusted' else 'Raw'}</b>"
+                f"</div>",
+                unsafe_allow_html=True
             )
-        ),
-        row=1, col=1
-    )
+        with col_period_buttons:
+            top_period = st.segmented_control(
+                "Chart Period Selector",
+                options=PERIOD_OPTIONS,
+                default=timeframe,
+                key="top_period_btn",
+                label_visibility="collapsed"
+            )
+            if top_period and top_period != st.session_state["timeframe"]:
+                st.session_state["timeframe"] = top_period
+                st.rerun()
 
-    # ----------------- Support & Resistance Levels (Row 1) -----------------
-    if show_sr and sr_data and sr_data.get("levels"):
-        for lvl in sr_data["levels"]:
-            ltype = lvl["type"]
-            lname = lvl["name"]
-            lprice = lvl["price"]
-            ldist = lvl["dist_pct"]
+        # Price columns (c_open, c_high, c_low, c_close, is_adj) were resolved above for header metrics
 
-            if ltype == "resistance":
-                line_color = "rgba(239, 83, 80, 0.85)"
-                dash_style = "dash"
-                label_prefix = "Resistance"
-            elif ltype == "support":
-                line_color = "rgba(38, 166, 154, 0.85)"
-                dash_style = "dash"
-                label_prefix = "Support"
-            else:  # pivot
-                line_color = "rgba(255, 193, 7, 0.85)"
-                dash_style = "dot"
-                label_prefix = "Pivot"
+        # Calculate RSI
+        if show_rsi:
+            df["RSI"] = calculate_rsi(c_close, period=14)
 
+        # Dynamic Volume colors
+        vol_colors = [
+            "rgba(38, 166, 154, 0.45)" if c >= o else "rgba(239, 83, 80, 0.45)"
+            for c, o in zip(c_close, c_open)
+        ]
+
+        # ----------------- Dynamic Subplot Architecture -----------------
+        row_titles = [f"{selected_ticker} Price Action ({'Adjusted' if is_adj else 'Raw'})"]
+        specs = [[{"secondary_y": (show_volume and vol_mode == "Overlay on Price Chart")}]]
+        row_heights = [0.7]
+
+        has_vol_subplot = show_volume and (vol_mode == "Separate Subplot")
+
+        if has_vol_subplot and show_rsi:
+            rows_total = 3
+            vol_row = 2
+            rsi_row = 3
+            row_heights = [0.60, 0.20, 0.20]
+            row_titles.extend(["Volume", "RSI (14)"])
+            specs.extend([[{}], [{}]])
+            chart_height = 800
+        elif has_vol_subplot and not show_rsi:
+            rows_total = 2
+            vol_row = 2
+            rsi_row = None
+            row_heights = [0.75, 0.25]
+            row_titles.append("Volume")
+            specs.append([{}])
+            chart_height = 650
+        elif not has_vol_subplot and show_rsi:
+            rows_total = 2
+            vol_row = 1
+            rsi_row = 2
+            row_heights = [0.75, 0.25]
+            row_titles.append("RSI (14)")
+            specs.append([{}])
+            chart_height = 650
+        else:
+            rows_total = 1
+            vol_row = 1
+            rsi_row = None
+            row_heights = [1.0]
+            chart_height = 550
+
+        fig = make_subplots(
+            rows=rows_total,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.03,
+            row_heights=row_heights,
+            subplot_titles=row_titles,
+            specs=specs
+        )
+
+        # ----------------- 1. Price Traces (Row 1) -----------------
+        # Bollinger Bands (20, 2σ) - Blue
+        if show_bb20 and "bb_upper_20_2" in df.columns:
             fig.add_trace(
                 go.Scatter(
-                    x=df.index,
-                    y=[lprice] * len(df),
-                    mode="lines",
-                    name=f"{lname} {label_prefix} (${lprice:,.2f})",
-                    line=dict(color=line_color, width=1.5, dash=dash_style),
-                    hoverinfo="skip"
+                    x=df.index, y=df["bb_upper_20_2"],
+                    mode="lines", name="Upper BB (20, 2σ)",
+                    line=dict(color="rgba(33, 150, 243, 0.6)", width=1),
+                    hovertemplate="Upper BB (20, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_lower_20_2"],
+                    mode="lines", name="Lower BB (20, 2σ)",
+                    line=dict(color="rgba(33, 150, 243, 0.6)", width=1),
+                    fill="tonexty", fillcolor="rgba(33, 150, 243, 0.08)",
+                    hoveron="points",
+                    hovertemplate="Lower BB (20, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_mid_20"],
+                    mode="lines", name="BB Mid (20)",
+                    line=dict(color="rgba(33, 150, 243, 0.9)", width=1, dash="dot"),
+                    hovertemplate="BB Mid (20): $%{y:,.2f}<extra></extra>"
                 ),
                 row=1, col=1
             )
 
-            fig.add_annotation(
-                x=df.index[-1],
-                y=lprice,
-                text=f"<b>{lname}</b> ${lprice:,.2f}",
-                showarrow=False,
-                xanchor="right",
-                yanchor="middle",
-                xshift=-6,
-                font=dict(size=10, color=line_color),
-                bgcolor="rgba(24, 28, 38, 0.85)",
-                bordercolor=line_color,
-                borderwidth=1,
-                borderpad=3,
+        # Bollinger Bands (20, 3σ) - Blue Dash
+        if show_bb20_3s and "bb_upper_20_3" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_upper_20_3"],
+                    mode="lines", name="Upper BB (20, 3σ)",
+                    line=dict(color="rgba(33, 150, 243, 0.5)", width=1, dash="dash"),
+                    hovertemplate="Upper BB (20, 3σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_lower_20_3"],
+                    mode="lines", name="Lower BB (20, 3σ)",
+                    line=dict(color="rgba(33, 150, 243, 0.5)", width=1, dash="dash"),
+                    fill="tonexty", fillcolor="rgba(33, 150, 243, 0.04)",
+                    hoveron="points",
+                    hovertemplate="Lower BB (20, 3σ): $%{y:,.2f}<extra></extra>"
+                ),
                 row=1, col=1
             )
 
-    # ----------------- 2. Trading Volume Traces -----------------
-    if show_volume and "volume" in df.columns:
-        is_overlay = (vol_mode == "Overlay on Price Chart")
-        v_target_row = 1 if is_overlay else vol_row
-        v_secondary_y = is_overlay
-
-        # Volume Bars
-        fig.add_trace(
-            go.Bar(
-                x=df.index,
-                y=df["volume"],
-                name="Volume",
-                marker_color=vol_colors,
-                marker_line_width=0,
-                hovertemplate="Volume: %{y:,.0f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
-            ),
-            row=v_target_row, col=1, secondary_y=v_secondary_y
-        )
-
-        # 20-Day Volume SMA line
-        if "vol_sma_20" in df.columns:
+        # Bollinger Bands (50, 2σ) - Green
+        if show_bb50 and "bb_upper_50_2" in df.columns:
             fig.add_trace(
                 go.Scatter(
+                    x=df.index, y=df["bb_upper_50_2"],
+                    mode="lines", name="Upper BB (50, 2σ)",
+                    line=dict(color="rgba(76, 175, 80, 0.6)", width=1),
+                    hovertemplate="Upper BB (50, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_lower_50_2"],
+                    mode="lines", name="Lower BB (50, 2σ)",
+                    line=dict(color="rgba(76, 175, 80, 0.6)", width=1),
+                    fill="tonexty", fillcolor="rgba(76, 175, 80, 0.06)",
+                    hoveron="points",
+                    hovertemplate="Lower BB (50, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_mid_50"],
+                    mode="lines", name="BB Mid (50)",
+                    line=dict(color="rgba(76, 175, 80, 0.9)", width=1, dash="dot"),
+                    hovertemplate="BB Mid (50): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        # Bollinger Bands (100, 2σ) - Yellow #ffd600
+        if show_bb100 and "bb_upper_100_2" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_upper_100_2"],
+                    mode="lines", name="Upper BB (100, 2σ)",
+                    line=dict(color="rgba(255, 214, 0, 0.65)", width=1),
+                    hovertemplate="Upper BB (100, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_lower_100_2"],
+                    mode="lines", name="Lower BB (100, 2σ)",
+                    line=dict(color="rgba(255, 214, 0, 0.65)", width=1),
+                    fill="tonexty", fillcolor="rgba(255, 214, 0, 0.07)",
+                    hoveron="points",
+                    hovertemplate="Lower BB (100, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_mid_100"],
+                    mode="lines", name="BB Mid (100)",
+                    line=dict(color="rgba(255, 214, 0, 0.95)", width=1, dash="dot"),
+                    hovertemplate="BB Mid (100): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        # Bollinger Bands (200, 2σ) - Red #f44336
+        if show_bb200 and "bb_upper_200_2" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_upper_200_2"],
+                    mode="lines", name="Upper BB (200, 2σ)",
+                    line=dict(color="rgba(244, 67, 54, 0.6)", width=1),
+                    hovertemplate="Upper BB (200, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_lower_200_2"],
+                    mode="lines", name="Lower BB (200, 2σ)",
+                    line=dict(color="rgba(244, 67, 54, 0.6)", width=1),
+                    fill="tonexty", fillcolor="rgba(244, 67, 54, 0.06)",
+                    hoveron="points",
+                    hovertemplate="Lower BB (200, 2σ): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["bb_mid_200"],
+                    mode="lines", name="BB Mid (200)",
+                    line=dict(color="rgba(244, 67, 54, 0.9)", width=1, dash="dot"),
+                    hovertemplate="BB Mid (200): $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        # Moving Averages
+        if show_sma7 and "sma_7" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["sma_7"],
+                    mode="lines", name="7 SMA",
+                    line=dict(color="#9c27b0", width=1.5),
+                    hovertemplate="7 SMA: $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        if show_sma20 and "sma_20" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["sma_20"],
+                    mode="lines", name="20 SMA",
+                    line=dict(color="#2196f3", width=1.5),
+                    hovertemplate="20 SMA: $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        if show_sma50 and "sma_50" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["sma_50"],
+                    mode="lines", name="50 SMA",
+                    line=dict(color="#4caf50", width=1.5),
+                    hovertemplate="50 SMA: $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        if show_sma100 and "sma_100" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["sma_100"],
+                    mode="lines", name="100 SMA",
+                    line=dict(color="#ffd600", width=1.5),
+                    hovertemplate="100 SMA: $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+        if show_sma200 and "sma_200" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["sma_200"],
+                    mode="lines", name="200 SMA",
+                    line=dict(color="#f44336", width=1.5),
+                    hovertemplate="200 SMA: $%{y:,.2f}<extra></extra>"
+                ),
+                row=1, col=1
+            )
+
+
+        # Candlestick Trace
+        fig.add_trace(
+            go.Candlestick(
+                x=df.index,
+                open=c_open, high=c_high, low=c_low, close=c_close,
+                name="Candlesticks",
+                increasing_line_color="#26a69a", decreasing_line_color="#ef5350",
+                hovertemplate=(
+                    "Open: $%{open:,.2f}<br>"
+                    "High: $%{high:,.2f}<br>"
+                    "Low: $%{low:,.2f}<br>"
+                    "Close: $%{close:,.2f}<br>"
+                    "Date: %{x|%b %d, %Y}"
+                    "<extra></extra>"
+                )
+            ),
+            row=1, col=1
+        )
+
+        # ----------------- Support & Resistance Levels (Row 1) -----------------
+        if show_sr and sr_data and sr_data.get("levels"):
+            for lvl in sr_data["levels"]:
+                ltype = lvl["type"]
+                lname = lvl["name"]
+                lprice = lvl["price"]
+                ldist = lvl["dist_pct"]
+
+                if ltype == "resistance":
+                    line_color = "rgba(239, 83, 80, 0.85)"
+                    dash_style = "dash"
+                    label_prefix = "Resistance"
+                elif ltype == "support":
+                    line_color = "rgba(38, 166, 154, 0.85)"
+                    dash_style = "dash"
+                    label_prefix = "Support"
+                else:  # pivot
+                    line_color = "rgba(255, 193, 7, 0.85)"
+                    dash_style = "dot"
+                    label_prefix = "Pivot"
+
+                fig.add_trace(
+                    go.Scatter(
+                        x=df.index,
+                        y=[lprice] * len(df),
+                        mode="lines",
+                        name=f"{lname} {label_prefix} (${lprice:,.2f})",
+                        line=dict(color=line_color, width=1.5, dash=dash_style),
+                        hoverinfo="skip"
+                    ),
+                    row=1, col=1
+                )
+
+                fig.add_annotation(
+                    x=df.index[-1],
+                    y=lprice,
+                    text=f"<b>{lname}</b> ${lprice:,.2f}",
+                    showarrow=False,
+                    xanchor="right",
+                    yanchor="middle",
+                    xshift=-6,
+                    font=dict(size=10, color=line_color),
+                    bgcolor="rgba(24, 28, 38, 0.85)",
+                    bordercolor=line_color,
+                    borderwidth=1,
+                    borderpad=3,
+                    row=1, col=1
+                )
+
+        # ----------------- 2. Trading Volume Traces -----------------
+        if show_volume and "volume" in df.columns:
+            is_overlay = (vol_mode == "Overlay on Price Chart")
+            v_target_row = 1 if is_overlay else vol_row
+            v_secondary_y = is_overlay
+
+            # Volume Bars
+            fig.add_trace(
+                go.Bar(
                     x=df.index,
-                    y=df["vol_sma_20"],
-                    mode="lines",
-                    name="Vol SMA (20)",
-                    line=dict(color="#bdbdbd", width=1, dash="dash"),
-                    hovertemplate="Avg Vol: %{y:,.0f}<extra></extra>"
+                    y=df["volume"],
+                    name="Volume",
+                    marker_color=vol_colors,
+                    marker_line_width=0,
+                    hovertemplate="Volume: %{y:,.0f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
                 ),
                 row=v_target_row, col=1, secondary_y=v_secondary_y
             )
 
-        if is_overlay:
-            max_vol = df["volume"].max()
-            if pd.notna(max_vol) and max_vol > 0:
-                fig.update_yaxes(
-                    range=[0, max_vol * 4.5],
-                    showgrid=False,
-                    showticklabels=False,
-                    secondary_y=True,
-                    row=1, col=1
+            # 20-Day Volume SMA line
+            if "vol_sma_20" in df.columns:
+                fig.add_trace(
+                    go.Scatter(
+                        x=df.index,
+                        y=df["vol_sma_20"],
+                        mode="lines",
+                        name="Vol SMA (20)",
+                        line=dict(color="#bdbdbd", width=1, dash="dash"),
+                        hovertemplate="Avg Vol: %{y:,.0f}<extra></extra>"
+                    ),
+                    row=v_target_row, col=1, secondary_y=v_secondary_y
                 )
+
+            if is_overlay:
+                max_vol = df["volume"].max()
+                if pd.notna(max_vol) and max_vol > 0:
+                    fig.update_yaxes(
+                        range=[0, max_vol * 4.5],
+                        showgrid=False,
+                        showticklabels=False,
+                        secondary_y=True,
+                        row=1, col=1
+                    )
+            else:
+                fig.update_yaxes(title_text="Volume", row=vol_row, col=1)
+
+        # ----------------- 3. RSI Subplot -----------------
+        if show_rsi and rsi_row is not None and "RSI" in df.columns:
+            fig.add_trace(
+                go.Scatter(
+                    x=df.index, y=df["RSI"],
+                    mode="lines", name="RSI (14)",
+                    line=dict(color="#ab47bc", width=1.5),
+                    hovertemplate="RSI: %{y:.2f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
+                ),
+                row=rsi_row, col=1
+            )
+            fig.add_hline(y=70, line_dash="dot", line_color="rgba(239, 83, 80, 0.6)", row=rsi_row, col=1)
+            fig.add_hline(y=30, line_dash="dot", line_color="rgba(38, 166, 154, 0.6)", row=rsi_row, col=1)
+            fig.add_hrect(y0=30, y1=70, fillcolor="gray", opacity=0.08, line_width=0, row=rsi_row, col=1)
+            fig.update_yaxes(title_text="RSI", range=[0, 100], row=rsi_row, col=1)
+
+        is_crosshair = (cursor_mode == "Crosshair Timeline")
+
+        # ----------------- Formatting -----------------
+        fig.update_layout(
+            template="plotly_dark",
+            height=chart_height,
+            margin=dict(l=30, r=30, t=50, b=65),
+            xaxis_rangeslider_visible=False,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            bargap=0.1,
+            hovermode="x" if is_crosshair else "closest",
+            spikedistance=-1 if is_crosshair else 0,
+            hoverdistance=100 if is_crosshair else 25
+        )
+
+        if is_crosshair:
+            # Crosshair vertical spikeline: draw line down from cross across all subplots to the timeline
+            fig.update_xaxes(
+                showspikes=True,
+                spikemode="across+toaxis",
+                spikesnap="cursor",
+                spikethickness=1,
+                spikedash="solid",
+                spikecolor="rgba(144, 202, 249, 0.7)",
+                hoverformat="%b %d, %Y",
+                showgrid=True,
+                gridcolor="rgba(255, 255, 255, 0.08)",
+                showline=True,
+                linecolor="#374151"
+            )
         else:
-            fig.update_yaxes(title_text="Volume", row=vol_row, col=1)
+            # Standard mode: clean grid, no vertical crosshair line across chart
+            fig.update_xaxes(
+                showspikes=False,
+                showgrid=True,
+                gridcolor="rgba(255, 255, 255, 0.08)",
+                showline=True,
+                linecolor="#374151"
+            )
 
-    # ----------------- 3. RSI Subplot -----------------
-    if show_rsi and rsi_row is not None and "RSI" in df.columns:
-        fig.add_trace(
-            go.Scatter(
-                x=df.index, y=df["RSI"],
-                mode="lines", name="RSI (14)",
-                line=dict(color="#ab47bc", width=1.5),
-                hovertemplate="RSI: %{y:.2f}<br>Date: %{x|%b %d, %Y}<extra></extra>"
-            ),
-            row=rsi_row, col=1
-        )
-        fig.add_hline(y=70, line_dash="dot", line_color="rgba(239, 83, 80, 0.6)", row=rsi_row, col=1)
-        fig.add_hline(y=30, line_dash="dot", line_color="rgba(38, 166, 154, 0.6)", row=rsi_row, col=1)
-        fig.add_hrect(y0=30, y1=70, fillcolor="gray", opacity=0.08, line_width=0, row=rsi_row, col=1)
-        fig.update_yaxes(title_text="RSI", range=[0, 100], row=rsi_row, col=1)
-
-    is_crosshair = (cursor_mode == "Crosshair Timeline")
-
-    # ----------------- Formatting -----------------
-    fig.update_layout(
-        template="plotly_dark",
-        height=chart_height,
-        margin=dict(l=30, r=30, t=50, b=65),
-        xaxis_rangeslider_visible=False,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        bargap=0.1,
-        hovermode="x" if is_crosshair else "closest",
-        spikedistance=-1 if is_crosshair else 0,
-        hoverdistance=100 if is_crosshair else 25
-    )
-
-    if is_crosshair:
-        # Crosshair vertical spikeline: draw line down from cross across all subplots to the timeline
+        # Style the bottom-most subplot to clearly display Date ticks and Title
         fig.update_xaxes(
-            showspikes=True,
-            spikemode="across+toaxis",
-            spikesnap="cursor",
-            spikethickness=1,
-            spikedash="solid",
-            spikecolor="rgba(144, 202, 249, 0.7)",
-            hoverformat="%b %d, %Y",
-            showgrid=True,
-            gridcolor="rgba(255, 255, 255, 0.08)",
-            showline=True,
-            linecolor="#374151"
-        )
-    else:
-        # Standard mode: clean grid, no vertical crosshair line across chart
-        fig.update_xaxes(
-            showspikes=False,
-            showgrid=True,
-            gridcolor="rgba(255, 255, 255, 0.08)",
-            showline=True,
-            linecolor="#374151"
+            showticklabels=True,
+            type="date",
+            tickformat="%b %d, %Y",
+            tickfont=dict(color="#b0bec5", size=11),
+            title_text="Date",
+            title_font=dict(color="#90caf9", size=13),
+            row=rows_total, col=1
         )
 
-    # Style the bottom-most subplot to clearly display Date ticks and Title
-    fig.update_xaxes(
-        showticklabels=True,
-        type="date",
-        tickformat="%b %d, %Y",
-        tickfont=dict(color="#b0bec5", size=11),
-        title_text="Date",
-        title_font=dict(color="#90caf9", size=13),
-        row=rows_total, col=1
-    )
+        fig.update_yaxes(title_text="Price (USD)", row=1, col=1)
 
-    fig.update_yaxes(title_text="Price (USD)", row=1, col=1)
+        st.plotly_chart(fig, width="stretch")
 
-    st.plotly_chart(fig, width="stretch")
+with tab_vrp:
+    render_brier_calibration_tab(OPTIONS_DB_PATH)
+
+with tab_roll:
+    render_tax_roll_evaluator_tab(OPTIONS_DB_PATH)
+
+with tab_surf:
+    render_parameter_surface_tab(OPTIONS_DB_PATH)
